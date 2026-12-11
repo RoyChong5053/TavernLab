@@ -1530,6 +1530,12 @@ function renderChatAuditText(a) {
     out.push(`── ${String(m.role || '?').toUpperCase()} ─────────────────────────`);
     out.push(contentText(m.content) || '(empty)');
   }
+  if (a.reasoning_text) {
+    out.push('');
+    out.push(`── THINKING (${fmtNum(a.reasoning_chars || a.reasoning_text.length)} chars) ───────────`);
+    const r = a.reasoning_text.length > 3000 ? a.reasoning_text.slice(0, 3000) + '\n… [thinking truncated for display; full text is in the audit file]' : a.reasoning_text;
+    out.push(r);
+  }
   if (a.reply_text) {
     out.push('');
     out.push('── REPLY ───────────────────────────────');
@@ -1630,7 +1636,7 @@ async function loadAudit(id, allowRefresh) {
     : 'Memory: disabled';
   $('#audit-summary').innerHTML =
     `<b>${a.total_tokens}</b> / ${a.budget_tokens} input tokens (estimate ${est} vs actual ${act || '?'}` +
-    `${comp ? ' · completion ' + comp : ''} · max_tokens ${a.max_tokens || '?'}${fin ? ' · finish=' + esc(fin) : ''}` +
+    `${comp ? ' · completion ' + comp : ''}${a.reasoning_chars ? ' · thinking ' + fmtNum(a.reasoning_chars) + ' chars' : ''} · max_tokens ${a.max_tokens || '?'}${fin ? ' · finish=' + esc(fin) : ''}` +
     `) · window ${a.window ? Math.round(a.window / 1024) + 'k' : '?'} · dropped: ${esc((a.dropped || []).join(', ') || 'none')}` +
     `${truncWarn}${overWarn}<br>${memTxt}` +
     `<br><span class="meta">Sliding window: input budget = window − reply reserve. L1 is never trimmed; L3 is dropped first; L2 is evicted by tier (RAG drops the lowest score, chat drops the oldest, keeping the floor).</span>`;

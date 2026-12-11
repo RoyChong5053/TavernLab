@@ -550,3 +550,37 @@ func TestCharBaseUsesCleanSession(t *testing.T) {
 		t.Fatalf("charBase escaped the characters dir: %q", got)
 	}
 }
+
+// The chat audit must capture the thinking payload for later debugging while
+// the persisted reply stays content-only.
+func TestToAuditCapturesReasoning(t *testing.T) {
+	up := []byte(`{"model":"auto-chat","messages":[{"role":"user","content":"hi"}],"max_tokens":8192}`)
+	for name, respBody := range map[string]string{
+		"reasoning field":        `{"choices":[{"message":{"role":"assistant","content":"OK","reasoning":"deep thought"},"finish_reason":"stop"}]}`,
+		"reasoning_content wins": `{"choices":[{"message":{"role":"assistant","content":"OK","reasoning":"legacy","reasoning_content":"preferred"},"finish_reason":"stop"}]}`,
+		"stream rebuilt":         `{"choices":[{"message":{"role":"assistant","content":"OK","reasoning_content":"streamed think"},"finish_reason":"stop"}],"stream_rebuilt":true}`,
+	} {
+		rec := toAudit("t1", "auto-chat", engine.AssembleResult{}, up, []byte(respBody), nil, nil)
+		if rec.ReplyText != "OK" {
+			t.Fatalf("%s: ReplyText = %q, want OK", name, rec.ReplyText)
+		}
+		want := map[string]string{
+			"reasoning field":        "deep thought",
+			"reasoning_content wins": "preferred",
+			"stream rebuilt":         "streamed think",
+		}[name]
+		if rec.ReasoningText != want {
+			t.Fatalf("%s: ReasoningText = %q, want %q", name, rec.ReasoningText, want)
+		}
+		if rec.ReasoningChars != len([]rune(want)) {
+			t.Fatalf("%s: ReasoningChars = %d, want %d", name, rec.ReasoningChars, len([]rune(want)))
+		}
+	}
+
+	// No thinking payload -> empty fields, audit JSON omits them.
+	rec := toAudit("t2", "auto-chat", engine.AssembleResult{}, up,
+		[]byte(`{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`), nil, nil)
+	if rec.ReasoningText != "" || rec.ReasoningChars != 0 {
+		t.Fatalf("no-thinking reply must leave reasoning fields empty, got %q/%d", rec.ReasoningText, rec.ReasoningChars)
+	}
+}

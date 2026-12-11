@@ -57,8 +57,12 @@ type Audit struct {
 	Dropped     []string       `json:"dropped"`
 	Raw         map[string]any `json:"raw_request"`
 	ReplyText   string         `json:"reply_text,omitempty"`
-	Upstream    map[string]any `json:"upstream_usage,omitempty"`
-	Memory      map[string]any `json:"memory,omitempty"` // mcp recall: query/collection/hits/error
+	// Reasoning is the model's thinking payload (reasoning_content/reasoning),
+	// audit-only: never persisted to chat history or shown in the chat UI.
+	ReasoningText  string         `json:"reasoning_text,omitempty"`
+	ReasoningChars int            `json:"reasoning_chars,omitempty"`
+	Upstream       map[string]any `json:"upstream_usage,omitempty"`
+	Memory         map[string]any `json:"memory,omitempty"` // mcp recall: query/collection/hits/error
 	// PromptText is the human-readable prompt actually sent to the provider,
 	// i.e. AFTER any context_sanitize cleaning. When the audit Sanitize block
 	// is present, PromptText == "what the model saw".

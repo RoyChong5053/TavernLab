@@ -2027,7 +2027,7 @@ func main() {
 			http.Error(w, "streaming unsupported", 500)
 			return
 		}
-		status, full, usage, finish, cut := forwardOllamaStream(client, s.Upstream, s.APIKey, upBody, model, w, flusher)
+		status, full, reasoning, usage, finish, cut := forwardOllamaStream(client, s.Upstream, s.APIKey, upBody, model, w, flusher)
 		rebuiltBody := map[string]any{
 			"choices": []map[string]any{{
 				"index":         0,
@@ -2035,6 +2035,9 @@ func main() {
 				"finish_reason": finish,
 			}},
 			"stream_rebuilt": true, "via": "ollama-shim",
+		}
+		if reasoning != "" {
+			rebuiltBody["choices"].([]map[string]any)[0]["message"].(map[string]any)["reasoning_content"] = reasoning
 		}
 		if cut {
 			rebuiltBody["upstream_cut"] = true
@@ -2259,6 +2262,7 @@ func toAudit(id string, model any, res engine.AssembleResult, upBody, respBody [
 		}
 		streamErr, _ = resp["stream_error"].(string)
 	}
+	reasoning := replyReasoning(respBody)
 	cut := false
 	if resp != nil {
 		if v, ok := resp["upstream_cut"].(bool); ok && v {
@@ -2330,7 +2334,8 @@ func toAudit(id string, model any, res engine.AssembleResult, upBody, respBody [
 		MaxTokens: maxTok, ImageCount: imgCount,
 		Modules: rows,
 		Dropped: res.Dropped, Raw: raw, ReplyText: reply, Upstream: usage,
-		Memory: mem,
+		ReasoningText: capRunes(reasoning, 30000), ReasoningChars: len([]rune(reasoning)),
+		Memory:     mem,
 		PromptText: res.PromptText, Sanitize: san,
 	}
 }
@@ -2786,16 +2791,17 @@ func streamUpBody(model any, msgs []map[string]any, stream bool, maxTokens int) 
 
 // forwardOllamaStream POSTs an SSE chat body upstream and relays it as Ollama
 // NDJSON chunks ({"message":{"content":...},"done":false} … {"done":true}).
-// Returns upstream status, full assistant text (for audit/JSONL), usage,
+// Returns upstream status, full assistant text (for audit/JSONL), the
+// accumulated thinking payload (audit-only, never emitted to the client), usage,
 // finish reason, and whether the provider cut the stream (explicit
 // upstream_cut error event seen). A cut is never reported as a clean stop.
 // NOTE: like proxy.Forward this relays attempt bytes live; callers that retry
 // on cut accept a cosmetic partial+full duplication in the live view while
 // the persisted message stays correct.
-func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []byte, model string, w http.ResponseWriter, flusher http.Flusher) (int, string, map[string]any, string, bool) {
+func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []byte, model string, w http.ResponseWriter, flusher http.Flusher) (int, string, string, map[string]any, string, bool) {
 	req, err := http.NewRequest("POST", strings.TrimRight(upstream, "/")+"/v1/chat/completions", bytes.NewReader(upBody))
 	if err != nil {
-		return 500, "", nil, "error", false
+		return 500, "", "", nil, "error", false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -2804,7 +2810,7 @@ func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 502, "", nil, "error", false
+		return 502, "", "", nil, "error", false
 	}
 	defer resp.Body.Close()
 	w.Header().Set("Content-Type", "application/x-ndjson")
@@ -2831,7 +2837,7 @@ func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []
 		b, _ := io.ReadAll(resp.Body)
 		obs.Warn("app upstream stream error", map[string]any{"status": resp.StatusCode, "body": excerpt(string(b), 300)})
 		writeTerm("error", excerpt(string(b), 500))
-		return resp.StatusCode, "", nil, "error", false
+		return resp.StatusCode, "", "", nil, "error", false
 	}
 
 	emit := func(content string) {
@@ -2844,6 +2850,7 @@ func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []
 		flusher.Flush()
 	}
 	var full strings.Builder
+	var reasoningFull strings.Builder
 	var usage map[string]any
 	finishReason := ""
 	upstreamCut := false
@@ -2864,7 +2871,9 @@ func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
@@ -2885,6 +2894,12 @@ func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []
 				full.WriteString(c.Delta.Content)
 				emit(c.Delta.Content)
 			}
+			// Audit-only: accumulate thinking separately, never emit it.
+			if c.Delta.ReasoningContent != "" {
+				reasoningFull.WriteString(c.Delta.ReasoningContent)
+			} else if c.Delta.Reasoning != "" {
+				reasoningFull.WriteString(c.Delta.Reasoning)
+			}
 			if c.FinishReason != "" {
 				finishReason = c.FinishReason
 			}
@@ -2898,13 +2913,13 @@ func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []
 			"finish_reason": finishReason, "reply_len": full.Len(), "error": err.Error(),
 		})
 		writeTerm("error", "upstream stream interrupted: "+err.Error())
-		return resp.StatusCode, full.String(), usage, "error", upstreamCut
+		return resp.StatusCode, full.String(), reasoningFull.String(), usage, "error", upstreamCut
 	}
 	if upstreamCut {
 		// Explicit provider-cut signal: never a clean stop. The terminal
 		// error lets the caller decide on a silent retry.
 		writeTerm("error", "upstream cut (provider stopped without a finish_reason)")
-		return resp.StatusCode, full.String(), usage, "error", true
+		return resp.StatusCode, full.String(), reasoningFull.String(), usage, "error", true
 	}
 	if finishReason == "" {
 		// The stream reached EOF without a terminal finish_reason. one-api emits
@@ -2913,10 +2928,10 @@ func forwardOllamaStream(client *http.Client, upstream, apiKey string, upBody []
 		// was persisted as a complete reply — surface it as a cut so the caller's
 		// one silent retry fires and the reply is marked incomplete.
 		writeTerm("error", "upstream stream ended without finish_reason")
-		return resp.StatusCode, full.String(), usage, "error", true
+		return resp.StatusCode, full.String(), reasoningFull.String(), usage, "error", true
 	}
 	writeTerm(finishReason, "")
-	return resp.StatusCode, full.String(), usage, finishReason, false
+	return resp.StatusCode, full.String(), reasoningFull.String(), usage, finishReason, false
 }
 
 // stubTitle falls back to the prompt head when the title LLM call fails.

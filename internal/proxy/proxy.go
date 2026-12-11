@@ -74,6 +74,7 @@ func Forward(client *http.Client, upstream, apiKey string, body []byte, stream b
 		return resp.StatusCode, payload, nil
 	}
 	var full strings.Builder
+	var reasoningFull strings.Builder
 	var usage map[string]any
 	finishReason := ""
 	// Transport observability (P0): every data line is counted, so a future
@@ -111,7 +112,9 @@ func Forward(client *http.Client, upstream, apiKey string, body []byte, stream b
 			var chunk struct {
 				Choices []struct {
 					Delta struct {
-						Content string `json:"content"`
+						Content          string `json:"content"`
+						ReasoningContent string `json:"reasoning_content"`
+						Reasoning        string `json:"reasoning"`
 					} `json:"delta"`
 					FinishReason string `json:"finish_reason"`
 				} `json:"choices"`
@@ -135,6 +138,12 @@ func Forward(client *http.Client, upstream, apiKey string, body []byte, stream b
 				}
 				for _, c := range chunk.Choices {
 					full.WriteString(c.Delta.Content)
+					// Audit-only: accumulate thinking separately, never into content.
+					if c.Delta.ReasoningContent != "" {
+						reasoningFull.WriteString(c.Delta.ReasoningContent)
+					} else if c.Delta.Reasoning != "" {
+						reasoningFull.WriteString(c.Delta.Reasoning)
+					}
 					if c.FinishReason != "" {
 						finishReason = c.FinishReason
 					}
@@ -212,6 +221,9 @@ func Forward(client *http.Client, upstream, apiKey string, body []byte, stream b
 			"saw_usage":       sawUsage,
 			"saw_finish":      gotFinish,
 		},
+	}
+	if reasoningFull.Len() > 0 {
+		rebuiltBody["choices"].([]map[string]any)[0]["message"].(map[string]any)["reasoning_content"] = reasoningFull.String()
 	}
 	if noFinishCut {
 		rebuiltBody["incomplete"] = true

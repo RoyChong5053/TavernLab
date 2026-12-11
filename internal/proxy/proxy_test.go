@@ -233,3 +233,41 @@ func TestForward_TransportCounters(t *testing.T) {
 		t.Fatalf("missing transport counters: %s", rebuilt)
 	}
 }
+
+// TestForward_StreamReasoningInRebuilt verifies thinking deltas are accumulated
+// into the rebuilt body (audit-only) without leaking into content, while the
+// live relay to the client stays byte-identical.
+func TestForward_StreamReasoningInRebuilt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		f, _ := w.(http.Flusher)
+		for _, s := range []string{
+			`data: {"choices":[{"delta":{"reasoning_content":"think "}}]}`,
+			`data: {"choices":[{"delta":{"reasoning":"more "}}]}`,
+			`data: {"choices":[{"delta":{"content":"Hi"}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+			"data: [DONE]",
+		} {
+			_, _ = w.Write([]byte(s + "\n\n"))
+			if f != nil {
+				f.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	rec := httptest.NewRecorder()
+	_, rebuilt, _ := Forward(&http.Client{}, srv.URL, "", []byte(`{"stream":true}`), true, rec, rec)
+	ch := firstChoice(t, rebuilt)
+	msg, _ := ch["message"].(map[string]any)
+	if msg["content"] != "Hi" {
+		t.Fatalf("content = %v, want Hi (%s)", msg["content"], rebuilt)
+	}
+	if msg["reasoning_content"] != "think more " {
+		t.Fatalf("reasoning_content = %v, want %q (%s)", msg["reasoning_content"], "think more ", rebuilt)
+	}
+	if !strings.Contains(rec.Body.String(), `"reasoning_content":"think "`) {
+		t.Fatalf("live relay must pass thinking deltas through unchanged: %s", rec.Body.String())
+	}
+}
