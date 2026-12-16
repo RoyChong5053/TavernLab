@@ -45,11 +45,17 @@ type RunAudit struct {
 
 	Attempts []Attempt `json:"attempts"`
 
-	// Outcome is ok | empty-delta | parse-failed | http-error.
-	Outcome   string `json:"outcome"`
-	Error     string `json:"error,omitempty"`
-	Delta     string `json:"delta,omitempty"` // accepted delta (ok runs only)
-	ElapsedMS int64  `json:"elapsed_ms"`
+	// Outcome is ok | empty-delta | parse-failed | retention-starved | http-error.
+	Outcome string `json:"outcome"`
+	Error   string `json:"error,omitempty"`
+	Delta   string `json:"delta,omitempty"` // accepted delta (ok runs only)
+	// Retention visibility: per-section entry counts before/after Retain and
+	// how many entries each section lost. Makes budget starvation obvious in
+	// the Audit page instead of silently dropping [LOG] every cycle.
+	RetainBefore  map[string]int `json:"retain_before,omitempty"`
+	RetainAfter   map[string]int `json:"retain_after,omitempty"`
+	RetainEvicted map[string]int `json:"retain_evicted,omitempty"`
+	ElapsedMS     int64          `json:"elapsed_ms"`
 }
 
 // Attempt is one upstream call. The extractor retries once when the reply is

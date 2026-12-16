@@ -1,8 +1,10 @@
 package distill
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 const prevSheet = `[USER STATE]
@@ -107,17 +109,17 @@ func TestRetainDropsOldestOverBudget(t *testing.T) {
 	for _, d := range []string{"18-09-2026", "19-09-2026", "20-09-2026", "21-09-2026", "22-09-2026"} {
 		b.WriteString("[" + d + " 10:00] " + strings.Repeat("y", 200) + "\n")
 	}
-	got := Retain(b.String(), 500, 0)
-	// The oldest dated log entries must be evicted first; the L1 STATE snapshot
-	// is never dropped to satisfy the budget.
+	got := Retain(b.String(), RetainOptions{MaxChars: 500})
+	// Oldest entries across all sections are evicted first, while the newest
+	// snapshot and newest log survive.
 	if strings.Contains(got, "18-09-2026 10:00") {
 		t.Fatalf("oldest log entries should be evicted:\n%s", got)
 	}
 	if !strings.Contains(got, "22-09-2026 10:00") {
 		t.Fatalf("newest log entry must survive:\n%s", got)
 	}
-	if !strings.Contains(got, "18-09-2026] mood ok") {
-		t.Fatalf("STATE lines must never be evicted by the budget:\n%s", got)
+	if !strings.Contains(got, "22-09-2026] mood ok") {
+		t.Fatalf("latest STATE snapshot must survive:\n%s", got)
 	}
 	if len([]rune(got)) > 500 {
 		t.Fatalf("budget exceeded: %d runes", len([]rune(got)))
@@ -125,7 +127,7 @@ func TestRetainDropsOldestOverBudget(t *testing.T) {
 }
 
 func TestRetainKeepsAllWhenUnderBudget(t *testing.T) {
-	got := Retain(prevSheet, 100000, 0)
+	got := Retain(prevSheet, RetainOptions{MaxChars: 100000})
 	if n := DayCount(got); n != 3 {
 		t.Fatalf("want 3 days preserved, got %d", n)
 	}
@@ -133,7 +135,7 @@ func TestRetainKeepsAllWhenUnderBudget(t *testing.T) {
 
 func TestRetainCapsEntryChars(t *testing.T) {
 	sheet := "[LOG]\n[25-09-2026 05:00] " + strings.Repeat("z", 40)
-	got := Retain(sheet, 0, 10)
+	got := Retain(sheet, RetainOptions{MaxEntryChars: 10})
 	if strings.Contains(got, strings.Repeat("z", 11)) {
 		t.Fatalf("entry text must be capped at 10 runes:\n%s", got)
 	}
@@ -189,6 +191,97 @@ func TestIsValid(t *testing.T) {
 	// The delta output shape must also be accepted.
 	if !IsValid("[STATE]\n[25-09-2026] ok\n\n[LOG]\n[25-09-2026 10:00] did a thing") {
 		t.Fatal("delta sheet must be valid")
+	}
+}
+
+// TestRetainStateOverBudgetKeepsLogs is the 2026-12 regression: 45 daily STATE
+// lines alone exceeded maxChars and Retain was exempting STATE from the budget,
+// so every fresh [LOG] line was evicted in the same cycle.
+func TestRetainStateOverBudgetKeepsLogs(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("[USER STATE]\n")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 40; i++ {
+		b.WriteString("[" + start.AddDate(0, 0, i).Format("02-01-2006") + "] " + strings.Repeat("s", 120) + "\n")
+	}
+	b.WriteString("\n[LOG]\n[16-12-2026 08:00] fresh log entry\n")
+	delta := "[STATE]\n[16-12-2026] today state\n\n[LOG]\n[16-12-2026 09:00] another fresh log\n"
+	merged := ApplyDelta(b.String(), delta)
+	got, stats := RetainWithStats(merged, RetainOptions{
+		MaxChars: 5000, MaxEntryChars: 300, StateMaxDays: 30, KeepDays: 3, MaxPerDay: 40,
+	})
+	if !strings.Contains(got, "fresh log entry") || !strings.Contains(got, "another fresh log") {
+		t.Fatalf("fresh LOG entries must survive a huge STATE:\n%s\nstats=%+v", got, stats)
+	}
+	if !strings.Contains(got, "today state") {
+		t.Fatalf("latest STATE snapshot must survive:\n%s", got)
+	}
+	if len([]rune(got)) > 5000 {
+		t.Fatalf("budget exceeded: %d runes", len([]rune(got)))
+	}
+	if missing := MissingEntries(got, delta); len(missing) != 0 {
+		t.Fatalf("fresh delta entries missing after retain: %v", missing)
+	}
+	// Old STATE days were evicted (StateMaxDays + budget), not left unbounded.
+	if strings.Contains(got, "[01-11-2026]") {
+		t.Fatalf("old STATE days should have been trimmed:\n%s", got)
+	}
+}
+
+func TestRetainStateMaxDaysAndPerDayCap(t *testing.T) {
+	start := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	var b strings.Builder
+	b.WriteString("[USER STATE]\n")
+	for i := 0; i < 45; i++ {
+		b.WriteString("[" + start.AddDate(0, 0, i).Format("02-01-2006") + "] state\n")
+	}
+	b.WriteString("\n[LOG]\n")
+	for i := 0; i < 10; i++ {
+		b.WriteString(fmt.Sprintf("[10-09-2026 %02d:00] log %d\n", i, i))
+	}
+	got, _ := RetainWithStats(b.String(), RetainOptions{StateMaxDays: 30, MaxPerDay: 3})
+	if n := len(parseSheet(got).entries("STATE")); n != 30 {
+		t.Fatalf("want 30 STATE days, got %d", n)
+	}
+	// 45 days from 01-08: newest 30 are days 15..44 (16-08 .. 14-09).
+	firstKept := start.AddDate(0, 0, 15).Format("02-01-2006")
+	beforeKept := start.AddDate(0, 0, 14).Format("02-01-2006")
+	if !strings.Contains(got, "["+firstKept+"] state") || strings.Contains(got, "["+beforeKept+"] state") {
+		t.Fatalf("STATE trim must keep newest 30 days from %s:\n%s", firstKept, got)
+	}
+	sh := parseSheet(got)
+	if n := len(sh.entries("LOG")); n != 3 {
+		t.Fatalf("want 3 LOG entries after per-day cap, got %d\n%s", n, got)
+	}
+	if strings.Contains(got, "log 0") || !strings.Contains(got, "log 9") {
+		t.Fatalf("per-day cap must keep newest entries:\n%s", got)
+	}
+}
+
+func TestRetainKeepDaysFloor(t *testing.T) {
+	sheet := "[USER STATE]\n[10-12-2026] old state morning\n[16-12-2026] current state\n\n[LOG]\n" +
+		"[10-12-2026 08:00] " + strings.Repeat("a", 200) + "\n" +
+		"[15-12-2026 08:00] recent\n" +
+		"[16-12-2026 08:00] today\n"
+	got := Retain(sheet, RetainOptions{MaxChars: 80, KeepDays: 2, StateMaxDays: 30})
+	// Newest two distinct dates (15,16) are protected even over budget.
+	if !strings.Contains(got, "recent") || !strings.Contains(got, "today") || !strings.Contains(got, "current state") {
+		t.Fatalf("newest KeepDays dates must stay:\n%s", got)
+	}
+	if strings.Contains(got, "old state morning") {
+		t.Fatalf("old entry should be evicted under budget:\n%s", got)
+	}
+}
+
+func TestMissingEntriesGuard(t *testing.T) {
+	delta := "[STATE]\n[16-12-2026] new state\n\n[LOG]\n[16-12-2026 08:00] fresh\n"
+	record := "[USER STATE]\n[16-12-2026] new state\n"
+	if m := MissingEntries(record, delta); len(m) != 1 || m[0].Tag != "LOG" {
+		t.Fatalf("want missing LOG entry, got %v", m)
+	}
+	record += "\n[LOG]\n[16-12-2026 08:00] fresh"
+	if m := MissingEntries(record, delta); len(m) != 0 {
+		t.Fatalf("nothing should be missing, got %v", m)
 	}
 }
 

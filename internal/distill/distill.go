@@ -67,6 +67,8 @@ const DefaultPrompt = `You are {{user}}'s fact extractor. The application owns t
 - Dates are ALWAYS DD-MM-YYYY. The message timestamps you see are ISO (YYYY-MM-DD) — convert them.
 - One event per line, in {{user}}'s own voice. No bullets, no sub-lines. Prefer a concrete noun over an abstraction: "grabbed dinner at Petronas, 30 minutes" over "ate".
 
+[STATE] is {{user}}'s CURRENT snapshot as of today, NOT a diary: at most one short line. Daily events belong in [LOG], never in [STATE].
+
 ## Output (exact format, nothing else)
 [STATE]
 [DD-MM-YYYY] <today's current snapshot, one line>
@@ -371,35 +373,71 @@ func (s *sheet) render() string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-// dropOldest removes the single oldest entry among the given tags. On the same
-// date a timestamped row sorts before a per-day state row. Reports whether
+// removeTag drops an empty section from the insertion order.
+func (s *sheet) removeTag(tag string) {
+	if len(s.byTag[tag]) > 0 {
+		return
+	}
+	delete(s.byTag, tag)
+	for i, t := range s.order {
+		if t == tag {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			break
+		}
+	}
+}
+
+// protectKey identifies one entry for retention protection.
+func protectKey(tag string, e Entry) string { return tag + "\x00" + e.key() }
+
+// dropOldestExcept removes the single oldest entry whose tag/key is not in
+// protected. On the same date a timestamped row sorts before a per-day state
+// row; ties between tags are broken deterministically so the result does not
+// depend on Go map iteration order. Returns the removed tag and whether
 // anything was dropped.
-func (s *sheet) dropOldest(tags ...string) bool {
+func (s *sheet) dropOldestExcept(protected map[string]bool) (string, bool) {
 	var best Entry
 	var bestTag, bestKey string
 	found := false
-	for _, tag := range tags {
-		for k, e := range s.byTag[tag] {
+	for _, tag := range s.orderedTags() {
+		for _, k := range sortedKeys(s.byTag[tag]) {
+			if protected[protectKey(tag, s.byTag[tag][k])] {
+				continue
+			}
+			e := s.byTag[tag][k]
 			if !found || dateOrder(e.Date) < dateOrder(best.Date) ||
-				(dateOrder(e.Date) == dateOrder(best.Date) && e.Time < best.Time) {
+				(dateOrder(e.Date) == dateOrder(best.Date) && e.Time < best.Time) ||
+				(dateOrder(e.Date) == dateOrder(best.Date) && e.Time == best.Time &&
+					(tag < bestTag || (tag == bestTag && k < bestKey))) {
 				best, bestTag, bestKey, found = e, tag, k, true
 			}
 		}
 	}
 	if !found {
-		return false
+		return "", false
 	}
 	delete(s.byTag[bestTag], bestKey)
-	if len(s.byTag[bestTag]) == 0 {
-		delete(s.byTag, bestTag)
-		for i, t := range s.order {
-			if t == bestTag {
-				s.order = append(s.order[:i], s.order[i+1:]...)
-				break
-			}
+	s.removeTag(bestTag)
+	return bestTag, true
+}
+
+func sortedKeys(m map[string]Entry) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *sheet) counts() map[string]int {
+	out := map[string]int{}
+	for tag, m := range s.byTag {
+		if len(m) > 0 {
+			out[tag] = len(m)
 		}
 	}
-	return true
+	return out
 }
 
 // Merge unions the previous record with an incoming one so a model that drops
@@ -421,30 +459,157 @@ func Merge(prev, next string) string {
 // appended and deduped by timestamp) — nothing already stored is ever lost.
 func ApplyDelta(prev, delta string) string { return Merge(prev, delta) }
 
-// Retain applies the deterministic code-side retention policy: a per-entry
-// character cap, then a total character budget that drops the oldest dated
-// entries first. The L1 [STATE] snapshot is never evicted to satisfy the
-// budget (it is tiny and is the character's current state); it is only
-// entry-capped. The LLM never deletes; this function is the only thing that
-// does.
-func Retain(str string, maxChars, maxEntryChars int) string {
+// RetainOptions is the deterministic retention policy passed in from
+// settings. Zero/negative limits mean "not set" for that cap.
+type RetainOptions struct {
+	MaxChars      int // total rune budget for the whole record
+	MaxEntryChars int // per-entry rune cap
+	StateMaxDays  int // newest N distinct STATE dates kept
+	KeepDays      int // always keep the newest N distinct dates (floor)
+	MaxPerDay     int // per-section, per-day entry cap (newest kept)
+}
+
+// RetainStats reports what Retain changed, for logs and audit files.
+type RetainStats struct {
+	BeforeChars int
+	AfterChars  int
+	Before      map[string]int
+	After       map[string]int
+	Evicted     map[string]int
+}
+
+// RetainWithStats applies the deterministic code-side retention policy and
+// reports per-section counts. Order:
+//  1. per-entry char cap on every section;
+//  2. per-section/per-day cap (newest kept);
+//  3. STATE capped to the newest StateMaxDays distinct days;
+//  4. total MaxChars budget: drop oldest entries across ALL sections,
+//     protecting the newest STATE snapshot and the newest KeepDays distinct
+//     dates. STATE is no longer exempt from the budget: a huge STATE section
+//     can never starve [LOG] out of existence.
+//
+// The LLM never deletes; this function is the only thing that does.
+func RetainWithStats(str string, o RetainOptions) (string, RetainStats) {
 	sh := parseSheet(str)
-	if maxEntryChars > 0 {
+	stats := RetainStats{
+		BeforeChars: len([]rune(sh.render())),
+		Before:      sh.counts(),
+		Evicted:     map[string]int{},
+	}
+	if o.MaxEntryChars > 0 {
 		for _, m := range sh.byTag {
 			for k, e := range m {
-				e.Text = capText(e.Text, maxEntryChars)
+				e.Text = capText(e.Text, o.MaxEntryChars)
 				m[k] = e
 			}
 		}
 	}
-	if maxChars > 0 {
-		for len([]rune(sh.render())) > maxChars {
-			if !sh.dropOldest(sh.tagsExcept("STATE")...) {
+	// Per-day cap for every non-STATE section (usually [LOG]): keep the newest
+	// MaxPerDay entries of each date.
+	if o.MaxPerDay > 0 {
+		for _, tag := range sh.orderedTags() {
+			if tag == "STATE" {
+				continue
+			}
+			byDate := map[string][]Entry{}
+			for _, e := range sh.entries(tag) {
+				byDate[e.Date] = append(byDate[e.Date], e)
+			}
+			for _, es := range byDate {
+				if len(es) <= o.MaxPerDay {
+					continue
+				}
+				for _, e := range es[:len(es)-o.MaxPerDay] {
+					delete(sh.byTag[tag], e.key())
+					stats.Evicted[tag]++
+				}
+			}
+			sh.removeTag(tag)
+		}
+	}
+	// STATE is per-day by design, but must not grow forever: keep only the
+	// newest StateMaxDays dates.
+	if o.StateMaxDays > 0 {
+		es := sh.entries("STATE")
+		if len(es) > o.StateMaxDays {
+			for _, e := range es[:len(es)-o.StateMaxDays] {
+				delete(sh.byTag["STATE"], e.key())
+				stats.Evicted["STATE"]++
+			}
+			sh.removeTag("STATE")
+		}
+	}
+	// Total budget: evict oldest entries across all sections, but protect the
+	// latest STATE snapshot and the KeepDays floor.
+	if o.MaxChars > 0 {
+		protected := map[string]bool{}
+		if es := sh.entries("STATE"); len(es) > 0 {
+			last := es[len(es)-1]
+			protected[protectKey("STATE", last)] = true
+		}
+		if o.KeepDays > 0 {
+			dateSet := map[string]bool{}
+			for _, m := range sh.byTag {
+				for _, e := range m {
+					dateSet[dateOrder(e.Date)] = true
+				}
+			}
+			dates := make([]string, 0, len(dateSet))
+			for d := range dateSet {
+				dates = append(dates, d)
+			}
+			sort.Strings(dates)
+			idx := len(dates) - o.KeepDays
+			if idx < 0 {
+				idx = 0
+			}
+			if idx < len(dates) {
+				cutoff := dates[idx]
+				for tag, m := range sh.byTag {
+					for _, e := range m {
+						if dateOrder(e.Date) >= cutoff {
+							protected[protectKey(tag, e)] = true
+						}
+					}
+				}
+			}
+		}
+		for len([]rune(sh.render())) > o.MaxChars {
+			tag, ok := sh.dropOldestExcept(protected)
+			if !ok {
 				break
+			}
+			stats.Evicted[tag]++
+		}
+	}
+	out := sh.render()
+	stats.After = sh.counts()
+	stats.AfterChars = len([]rune(out))
+	return out, stats
+}
+
+// Retain is the convenience wrapper returning only the retained record.
+func Retain(str string, o RetainOptions) string {
+	out, _ := RetainWithStats(str, o)
+	return out
+}
+
+// MissingEntries returns the delta entries (matched by section + date[, time]
+// key) that are absent from record. Used as a fail-closed guard so a run can
+// never silently write a record whose freshly extracted entries were all
+// evicted in the same cycle.
+func MissingEntries(record, delta string) []Entry {
+	have := parseSheet(record)
+	want := parseSheet(delta)
+	var out []Entry
+	for _, tag := range want.orderedTags() {
+		for _, e := range want.entries(tag) {
+			if _, ok := have.byTag[tag][e.key()]; !ok {
+				out = append(out, e)
 			}
 		}
 	}
-	return sh.render()
+	return out
 }
 
 // capText truncates free text to max runes.

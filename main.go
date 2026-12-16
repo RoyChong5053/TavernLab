@@ -460,7 +460,7 @@ func main() {
 				"reitti_enabled": s.ReittiEnabled, "reitti_mcp_url": s.ReittiMCPURL,
 				"reitti_timezone": s.ReittiTimezone, "reitti_window_hours": s.ReittiWindowHours,
 				"reitti_timeout_sec": s.ReittiTimeoutSec,
-				"sanitize_enabled": s.ContextSanitize != nil && s.ContextSanitize.Enabled,
+				"sanitize_enabled":   s.ContextSanitize != nil && s.ContextSanitize.Enabled,
 				"estimate_scale":     engine.TextScale(),
 				"auth_enabled":       auth.Enabled(), "admin_user": auth.User(),
 			})
@@ -662,17 +662,52 @@ func main() {
 			writeJSON(w, map[string]any{"ok": false, "error": "no distilled_memory records to backfill"})
 			return
 		}
+		// Also replay accepted audit deltas: a delta's LOG lines were evicted
+		// by the old STATE-starved budget and never made it into the stored
+		// snapshots, but data/audit/<id>-distill.json still holds them.
+		ids, _ := distill.ListRunAudits(cfg.DataRoot)
+		type timedSheet struct {
+			time  string
+			sheet string
+		}
+		var timed []timedSheet
+		for _, m := range all {
+			if m.Role == "distilled_memory" && strings.TrimSpace(m.Text) != "" {
+				timed = append(timed, timedSheet{m.Time, m.Text})
+			}
+		}
+		auditCount := 0
+		for _, id := range ids {
+			a, err := distill.LoadRunAudit(cfg.DataRoot, id)
+			if err != nil || a.Outcome != "ok" || strings.TrimSpace(a.Delta) == "" {
+				continue
+			}
+			if a.Session != "" && store.CleanSession(a.Session) != session {
+				continue
+			}
+			timed = append(timed, timedSheet{a.Time, a.Delta})
+			auditCount++
+		}
+		if len(sheets) == 0 && auditCount == 0 {
+			writeJSON(w, map[string]any{"ok": false, "error": "no distilled_memory records to backfill"})
+			return
+		}
+		sort.SliceStable(timed, func(i, j int) bool { return timed[i].time < timed[j].time })
+		merged := make([]string, 0, len(timed))
+		for _, t := range timed {
+			merged = append(merged, t.sheet)
+		}
 		base := filepath.Join(cfg.DataRoot, "characters", store.CleanSession(session))
 		if cur := distill.Load(cfg.DataRoot, session); cur != "" {
 			_ = os.WriteFile(filepath.Join(base, "distilled.md.bak"), []byte(cur+"\n"), 0o644)
 		}
-		final := distill.Retain(distill.Rebuild(sheets), s.DistillMaxChars, s.DistillMaxEntryChars)
+		final, rstats := distill.RetainWithStats(distill.Rebuild(merged), distillRetainOpts(s))
 		if err := distill.Save(cfg.DataRoot, session, final); err != nil {
 			http.Error(w, "save failed: "+err.Error(), 500)
 			return
 		}
-		obs.Info("distill rebuild", map[string]any{"session": session, "sheets": len(sheets), "days": distill.DayCount(final), "chars": len(final)})
-		writeJSON(w, map[string]any{"ok": true, "sheets": len(sheets), "days": distill.DayCount(final), "sheet": final})
+		obs.Info("distill rebuild", map[string]any{"session": session, "sheets": len(timed), "audits": auditCount, "days": distill.DayCount(final), "chars": len(final), "after": rstats.After, "evicted": rstats.Evicted})
+		writeJSON(w, map[string]any{"ok": true, "sheets": len(timed), "audits": auditCount, "days": distill.DayCount(final), "sections": rstats.After, "evicted": rstats.Evicted, "sheet": final})
 	})
 
 	// Memory test probe: POST {"query":"..."} -> the raw MCP response, so the
@@ -3273,14 +3308,7 @@ func runDistill(ctx context.Context, st *store.Store, client *http.Client, root 
 	if interval <= 0 {
 		interval = 8
 	}
-	maxChars := s.DistillMaxChars
-	if maxChars <= 0 {
-		maxChars = 4000
-	}
-	maxEntryChars := s.DistillMaxEntryChars
-	if maxEntryChars <= 0 {
-		maxEntryChars = 300
-	}
+	retainOpts := distillRetainOpts(s)
 	maxTokens := s.DistillMaxTokens
 	if maxTokens <= 0 {
 		maxTokens = distillMaxTokens
@@ -3423,10 +3451,28 @@ func runDistill(ctx context.Context, st *store.Store, client *http.Client, root 
 		obs.Warn("distill unparsed lines", map[string]any{"session": session, "n": len(bad), "sample": excerpt(bad[0], 120)})
 	}
 	// The LLM only extracted deltas. The app appends them and owns retention:
-	// restore anything it omitted, then trim by whole oldest days / per-day /
-	// per-entry caps, with the state and day floors. The LLM never deletes.
+	// restore anything it omitted, then trim by per-day / STATE-days / total
+	// budget caps. The LLM never deletes.
 	prev := distill.Load(root, session)
-	final := distill.Retain(distill.ApplyDelta(prev, delta), maxChars, maxEntryChars)
+	merged := distill.ApplyDelta(prev, delta)
+	final, rstats := distill.RetainWithStats(merged, retainOpts)
+	rec.RetainBefore = rstats.Before
+	rec.RetainAfter = rstats.After
+	rec.RetainEvicted = rstats.Evicted
+	// Fail-closed guard: if retention would drop any entry the model just
+	// extracted (e.g. the budget is still starved), refuse to overwrite the
+	// stored record and surface the problem instead of silently losing logs.
+	if missing := distill.MissingEntries(final, delta); len(missing) > 0 {
+		rec.Outcome = "retention-starved"
+		rec.Error = fmt.Sprintf("retention would drop %d fresh delta entries (keeping old record)", len(missing))
+		rec.Delta = delta
+		saveAudit()
+		obs.Warn("distill retention starved", map[string]any{
+			"session": session, "dropped": len(missing), "sample": excerpt(missing[0].Line(), 160),
+			"before": rstats.Before, "after": rstats.After, "evicted": rstats.Evicted,
+		})
+		return "", fmt.Errorf("%s", rec.Error)
+	}
 	if err := distill.Save(root, session, final); err != nil {
 		return "", err
 	}
@@ -3453,8 +3499,37 @@ func runDistill(ctx context.Context, st *store.Store, client *http.Client, root 
 		"session": session, "chars": len(final), "days": distill.DayCount(final),
 		"added": distill.DayCount(delta), "runs": meta.Runs, "model": model,
 		"max_tokens": maxTokens, "fresh_msgs": len(fresh),
+		"after": rstats.After, "evicted": rstats.Evicted,
 	})
 	return final, nil
+}
+
+// distillRetainOpts builds the retention policy from settings, applying the
+// same defaults the UI documents when a field is missing/zero.
+func distillRetainOpts(s settings.Settings) distill.RetainOptions {
+	o := distill.RetainOptions{
+		MaxChars:      s.DistillMaxChars,
+		MaxEntryChars: s.DistillMaxEntryChars,
+		StateMaxDays:  s.DistillStateMaxDays,
+		KeepDays:      s.DistillRetainDays,
+		MaxPerDay:     s.DistillMaxLogPerDay,
+	}
+	if o.MaxChars <= 0 {
+		o.MaxChars = 4000
+	}
+	if o.MaxEntryChars <= 0 {
+		o.MaxEntryChars = 300
+	}
+	if o.StateMaxDays <= 0 {
+		o.StateMaxDays = 30
+	}
+	if o.KeepDays <= 0 {
+		o.KeepDays = 3
+	}
+	if o.MaxPerDay <= 0 {
+		o.MaxPerDay = 40
+	}
+	return o
 }
 
 // writeDistillTmp renders one auto vectorize file (raw window + delta +
