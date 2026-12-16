@@ -18,6 +18,7 @@ const settings = Object.assign(
     context_window: 16384, reply_reserve: 4096, history_min_turns: 4,
     rerank_url: 'http://127.0.0.1:11437', char: 'Leer乐儿', model: '',
     stream: false, visible_turns: 10, user_name: 'RoyChong', avatar_px: 88,
+    chat_measure: 800, composer_lines: 9,
     ui_scale: 100, theme: 'st-dark', theme_custom: {}, nav_collapsed: false,
     wallpaper: {}, glass_alpha: 12, glass_blur: 16, wallpaper_dim: 30,
     noise: true,
@@ -495,6 +496,36 @@ function applyUiScale() {
   }
   const el = $('#set-uiscale');
   if (el) el.value = s;
+}
+
+/* ---------- chat reading column + composer growth (local preference) ---------- */
+// Reading width is a hard cap on the chat column/composer; 0 means full width.
+// The composer cap is computed here instead of in CSS so it can follow the
+// visual viewport: when a phone keyboard opens, innerHeight/`vh` barely move
+// but visualViewport shrinks, and the composer must yield space to the list.
+function composerMaxPx(lines) {
+  const ta = $('#input');
+  const cs = ta ? getComputedStyle(ta) : null;
+  // Read the metrics from the element so the cap cannot drift from CSS.
+  const lh = cs ? parseFloat(cs.lineHeight) : 0;
+  const box = cs
+    ? parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) +
+      parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth)
+    : 0;
+  const wanted = Math.round(lines * (lh || 24.75) + (box || 22));
+  const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 720;
+  const mobile = window.matchMedia('(max-width: 820px)').matches;
+  const guard = Math.round(vh * (mobile ? 0.34 : 0.42));
+  return Math.max(96, Math.min(wanted, guard));
+}
+function applyChatLayout() {
+  const rawW = +(settings.chat_measure ?? 800);
+  const rawLines = +(settings.composer_lines ?? 9);
+  const w = Math.min(2000, Math.max(0, Number.isFinite(rawW) ? rawW : 800));
+  const lines = Math.min(16, Math.max(3, Number.isFinite(rawLines) ? rawLines : 9));
+  document.documentElement.style.setProperty('--chat-measure', w > 0 ? w + 'px' : 'none');
+  document.documentElement.style.setProperty('--composer-max-h', composerMaxPx(lines) + 'px');
+  growComposer();
 }
 
 /* ---------- ui feedback: toast + async button helper ---------- */
@@ -1378,12 +1409,29 @@ async function send(regen = false) {
   }
 }
 $('#btn-send').onclick = () => asyncAction($('#btn-send'), send);
-// Composer auto-grow (max ~200px, then inner scroll). Reset after send.
+// Composer auto-grow: grow to the configured line count, then inner scroll.
 function growComposer() {
   const ta = $('#input');
   if (!ta) return;
   ta.style.height = 'auto';
-  ta.style.height = Math.min(200, ta.scrollHeight) + 'px';
+  const cs = getComputedStyle(ta);
+  // box-sizing is border-box globally: scrollHeight includes padding but not
+  // the border, so add it or the textarea is always ~2px too short (a tiny
+  // internal scroll that makes the caret feel like it jumps).
+  const border = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+  const needed = ta.scrollHeight + border;
+  let max = parseFloat(cs.maxHeight);
+  if (!Number.isFinite(max)) {
+    // Safety net if the engine cannot resolve the CSS var: use the last value
+    // applyChatLayout installed, never "grow forever".
+    max = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--composer-max-h')) || 260;
+  }
+  const capped = Math.min(needed, max);
+  ta.style.height = Math.max(0, capped) + 'px';
+  ta.style.overflowY = needed > max ? 'auto' : 'hidden';
+  // Growing the composer shrinks the message list. Keep a bottom-pinned reader
+  // at the bottom, but never steal the position of someone reading history.
+  if (userPinned) { const b = chatBox(); if (b) scrollToBottom(b); }
 }
 $('#input').addEventListener('input', () => {
   growComposer();
@@ -2457,6 +2505,8 @@ function fillSettingsForm() {
   $('#set-visible').value = settings.visible_turns || 10;
   $('#set-user').value = settings.user_name || '';
   $('#set-avatar-size').value = settings.avatar_px || 88;
+  $('#set-chat-measure').value = settings.chat_measure ?? 800;
+  $('#set-composer-lines').value = settings.composer_lines ?? 9;
   $('#set-glass-alpha').value = settings.glass_alpha ?? 12;
   $('#set-glass-blur').value = settings.glass_blur ?? 16;
   $('#set-wallpaper-dim').value = settings.wallpaper_dim ?? 30;
@@ -2474,6 +2524,11 @@ async function saveSettings(silent) {
   settings.stream = $('#set-stream').checked;
   settings.visible_turns = Math.min(200, Math.max(5, +$('#set-visible').value || 10));
   settings.avatar_px = Math.min(240, Math.max(32, +$('#set-avatar-size').value || 88));
+  // An empty field means "use the default", not "0 = full width".
+  const wv = $('#set-chat-measure').value.trim();
+  settings.chat_measure = wv === '' ? 800 : Math.min(2000, Math.max(0, +wv || 0));
+  const lv = $('#set-composer-lines').value.trim();
+  settings.composer_lines = lv === '' ? 9 : Math.min(16, Math.max(3, +lv || 9));
   settings.glass_alpha = Math.min(100, Math.max(0, +$('#set-glass-alpha').value || 0));
   settings.glass_blur = Math.min(32, Math.max(0, +$('#set-glass-blur').value || 0));
   settings.wallpaper_dim = Math.min(100, Math.max(0, +$('#set-wallpaper-dim').value || 0));
@@ -2482,6 +2537,7 @@ async function saveSettings(silent) {
   settings.model = $('#set-model').value || settings.model;
   store.set('settings', settings);
   applyUiScale();
+  applyChatLayout();
   // Only persist upstream/key when the user actually edited them. The browser's
   // password manager otherwise autofills this form with the saved login
   // username/password, which would overwrite the real One-API config.
@@ -2708,6 +2764,20 @@ document.querySelectorAll('[data-themek]').forEach((el) => {
   store.set('settings', settings);
   applyAvatarSize();
 }); }
+{ const w = $('#set-chat-measure'); if (w) w.addEventListener('change', () => {
+  // Apply on commit, not on every keystroke: typing "800" passes through "8",
+  // which would briefly squeeze the chat column to 8px.
+  const v = w.value.trim();
+  settings.chat_measure = v === '' ? 800 : Math.min(2000, Math.max(0, +v || 0));
+  store.set('settings', settings);
+  applyChatLayout();
+}); }
+{ const l = $('#set-composer-lines'); if (l) l.addEventListener('change', () => {
+  const v = l.value.trim();
+  settings.composer_lines = v === '' ? 9 : Math.min(16, Math.max(3, +v || 9));
+  store.set('settings', settings);
+  applyChatLayout();
+}); }
 // Re-pick the phone/desktop/4k file after rotation or a window resize.
 let wallpaperResizeTimer = null;
 window.addEventListener('resize', () => {
@@ -2715,13 +2785,23 @@ window.addEventListener('resize', () => {
   clearTimeout(wallpaperResizeTimer);
   wallpaperResizeTimer = setTimeout(applyWallpaper, 200);
 });
+// A resize (window, rotation, phone keyboard) changes the viewport guard, so
+// recompute the cap and re-run growth: the textarea may need to switch from
+// hidden overflow to an internal scrollbar, or the other way round.
+let chatResizeTimer = null;
+function scheduleComposerGrow() {
+  clearTimeout(chatResizeTimer);
+  chatResizeTimer = setTimeout(applyChatLayout, 100);
+}
+window.addEventListener('resize', scheduleComposerGrow);
+if (window.visualViewport) window.visualViewport.addEventListener('resize', scheduleComposerGrow);
 // autosave: any change in the settings form persists (debounced)
 let settingsSaveTimer = null;
 function scheduleSettingsSave() {
   clearTimeout(settingsSaveTimer);
   settingsSaveTimer = setTimeout(() => saveSettings(true).catch((e) => toast('Preference save failed: ' + e.message, 'err')), 600);
 }
-['set-window', 'set-reserve', 'set-uiscale', 'set-minrounds', 'set-rerank', 'set-stream', 'set-visible', 'set-avatar-size', 'set-user']
+['set-window', 'set-reserve', 'set-uiscale', 'set-minrounds', 'set-rerank', 'set-stream', 'set-visible', 'set-avatar-size', 'set-chat-measure', 'set-composer-lines', 'set-user']
   .forEach((id) => { const el = document.getElementById(id); if (el) el.addEventListener('change', scheduleSettingsSave); });
 // upstream/key are saved only via the explicit button (dirty-tracked).
 let upstreamDirty = false, apiKeyDirty = false;
@@ -2747,9 +2827,11 @@ async function init() {
   applyNavCollapsed();
   fillSettingsForm();
   applyUiScale();
+  applyChatLayout();
   await loadServerSettings();
   fillSettingsForm();
   applyUiScale();
+  applyChatLayout();
   $('#chat-char-name').textContent = settings.char;
   applyAvatarSize();
   loadUserAvatar();

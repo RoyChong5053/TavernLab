@@ -74,7 +74,7 @@
         <div class="composer-main">
           <div id="cmd-preview" class="cmd-preview hidden"></div>
           <div id="img-preview" class="img-preview hidden"></div>
-          <textarea id="input" rows="2" placeholder="Type a message… (Enter to send / Shift+Enter for newline; /regenerate to rerun the last reply; /web_search to search the web)"></textarea>
+          <textarea id="input" rows="2" placeholder="Type a message…" title="Enter to send · Shift+Enter for newline · /regenerate reruns the last reply · /web_search searches the web"></textarea>
         </div>
         <button id="btn-send" class="primary">➤</button>
       </div>
@@ -317,6 +317,10 @@
           <div class="row">
             <label>UI scale <input id="set-uiscale" type="number" min="80" max="150" value="100" style="width:64px"> %</label>
             <label>Chat avatar size <input id="set-avatar-size" type="number" min="32" max="240" value="88" style="width:64px"> px <span class="meta">(desktop)</span></label>
+          </div>
+          <div class="row">
+            <label title="Maximum width of the chat column and composer. 0 = full width.">Reading width <input id="set-chat-measure" type="number" min="0" max="2000" step="20" value="800" style="width:76px"> px <span class="meta">(0 = full)</span></label>
+            <label title="Composer grows up to this many lines, then scrolls internally.">Composer max lines <input id="set-composer-lines" type="number" min="3" max="16" value="9" style="width:56px"> lines</label>
           </div>
         </div>
       </div>

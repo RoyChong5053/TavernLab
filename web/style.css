@@ -22,6 +22,7 @@ body[data-theme="paper"] .code-head{background:rgba(0,0,0,.04)}
 body[data-theme="paper"] .code-head .code-copy:hover{background:rgba(0,0,0,.08);color:#23262d}
 /* custom 主题：颜色由 JS 写进 :root 行内变量，这里无声明 */
 *{box-sizing:border-box}
+:root{--chat-measure:800px;--composer-max-h:260px}
 html,body{height:100%}
 body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#1e293b,transparent),linear-gradient(180deg,var(--bg),var(--bg2));color:var(--txt);font:14px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;overflow:hidden;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 /* 颗粒噪点：全屏 SVG feTurbulence overlay，克制不喧哗；pointer-events:none 不挡交互 */
@@ -130,6 +131,10 @@ body[data-theme="paper"] .coll-item{background:rgba(255,255,255,.6)}
    Keeping the panel non-scrolling lets backdrop-filter actually frost on
    desktop (Chrome/Firefox skip blur on scroll containers). */
 .chat-box{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden;position:relative;padding:12px}
+/* Reading column: keep the conversation and composer on a comfortable
+   measure instead of letting a 1440p/4K window stretch every line. The
+   value is driven by Settings → Appearance (0 = full width). */
+.chat-head,.chat-box,.composer{width:100%;max-width:var(--chat-measure);margin-inline:auto}
 #chat{flex:1;min-height:0;overflow:auto}
 #btn-bottom{position:absolute;left:50%;transform:translateX(-50%);bottom:12px;margin:0;z-index:5;box-shadow:0 4px 16px rgba(0,0,0,.35)}
 #btn-bottom.hidden{display:none}
@@ -168,7 +173,27 @@ body[data-theme="st-dark"] .msg.user{background:rgba(125,211,252,.06)}
 .msg.err .retry{margin-top:6px;font-size:12px;padding:3px 8px}
 .composer{display:flex;gap:8px;padding:10px;flex:none;align-items:flex-end;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
 .composer-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
-.composer textarea{flex:1;resize:none;width:100%;max-height:200px;overflow-y:auto}
+.composer textarea{
+  /* flex:none, not flex:1: .composer-main is a column flex box, and flex:1
+     resolves to flex-basis:0%, which drops the textarea's height out of the
+     parent's intrinsic height. The box then stayed ~90px tall while the
+     textarea grew underneath it and spilled off the viewport. */
+  flex:none;resize:none;width:100%;
+  font-family:inherit;font-size:15px;line-height:1.65;
+  padding:10px 12px;border-radius:12px;
+  min-height:calc(1.65em * 2 + 22px);
+  max-height:var(--composer-max-h);
+  overflow-y:hidden;
+  caret-color:var(--acc);
+  /* Long drafts scroll internally past the cap; keep that bar quiet (the
+     native one is a bright stripe on the dark theme). */
+  scrollbar-width:thin;
+  scrollbar-color:var(--line) transparent;
+}
+.composer textarea::-webkit-scrollbar{width:8px}
+.composer textarea::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px;border:2px solid transparent;background-clip:content-box}
+.composer textarea::placeholder{color:var(--mut);opacity:.75}
+.composer textarea:focus{border-color:var(--acc);outline:none;box-shadow:0 0 0 2px rgba(125,211,252,.16)}
 .icon-btn{width:38px;height:38px;flex:none;font-size:20px;line-height:1;padding:0;border-radius:12px}
 .img-preview{display:flex;gap:6px;flex-wrap:wrap}
 .img-preview.hidden{display:none}
@@ -323,6 +348,7 @@ body[data-theme="tavern-glass"] .msg.user{background:linear-gradient(180deg,rgba
   .msg.user .body code,.msg.user .body pre{background:rgba(6,34,46,.14);border-color:rgba(6,34,46,.18)}
   .msg-img{max-width:160px}
   /* Bottom toolbar: hairline + tinted glass, with the safe-area inset. */
+  .chat-head,.chat-box,.composer{max-width:none;margin-inline:0}
   .composer{background:rgba(var(--bg-rgb),.88);border:none;border-top:1px solid var(--line);border-radius:0;box-shadow:none;backdrop-filter:blur(var(--glass-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--glass-blur)) saturate(var(--glass-sat));padding:8px 10px calc(8px + env(safe-area-inset-bottom,0px))}
   #toast-wrap{left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom,0px));align-items:stretch}
   .toast{max-width:none}
