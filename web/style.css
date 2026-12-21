@@ -524,7 +524,15 @@ body[data-theme="tavern-glass"] .msg.user{background:linear-gradient(180deg,rgba
 .audit-meta-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-size:12px}
 .audit-meta-grid .meta{font-size:11px}
 .audit-query{margin-top:8px;font-size:12px;line-height:1.5}
-.audit-excerpt{margin:8px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:rgba(0,0,0,.25);font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:160px;overflow:auto}
+.audit-excerpt{margin:8px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:rgba(0,0,0,.25);font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+/* Memory recall per-hit list: one scrollable container (nested touch scroll
+   was previously clipped at 160px with no way to pull it open on phones). */
+.audit-hits{margin-top:10px}
+.audit-hits>summary{cursor:pointer;user-select:none}
+.audit-hit-list{margin-top:8px;max-height:50vh;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:8px;padding-right:4px}
+.audit-hit{border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:rgba(0,0,0,.25)}
+.audit-hit-head{display:flex;align-items:center;gap:8px;margin-bottom:4px}
+.audit-hit-text{white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;color:var(--txt)}
 .audit-empty{padding:16px;font-size:13px;color:var(--mut)}
 body[data-theme="paper"] .audit-stat{background:rgba(0,0,0,.025)}
 body[data-theme="paper"] .audit-table th{background:rgba(0,0,0,.04)}

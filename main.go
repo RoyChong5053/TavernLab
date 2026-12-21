@@ -3163,6 +3163,22 @@ func resolveMCP(ctx context.Context, s settings.Settings, root, session string, 
 	info["excerpt"] = excerpt(text, 160)
 	items := parseRAGItems(text)
 	info["hits"] = len(items)
+	// Per-hit detail for the Audit page's memory card: rerank score + a
+	// truncated preview of each recalled chunk. Audit-only telemetry — the
+	// full text still reaches the model via the rag module. Capped per hit so
+	// the audit JSON stays small even at high top-k.
+	detail := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		body := it.Text
+		if nl := strings.IndexByte(body, '\n'); nl > 0 {
+			body = body[nl+1:] // drop the "--- Result N (score: x) ---" header line
+		}
+		detail = append(detail, map[string]any{
+			"score": it.EvictRank,
+			"text":  excerpt(strings.TrimSpace(body), 400),
+		})
+	}
+	info["items"] = detail
 	return items, info, nil
 }
 

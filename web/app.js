@@ -1707,6 +1707,19 @@ async function viewAudit() {
   const id = $('#audit-list').value;
   if (id) await loadAudit(id, true);
 }
+// Latest: one click to the newest record — re-reads the folder (so a turn
+// generated since the page opened is included), rebuilds the dropdown and
+// loads ids[0] directly. No Refresh → pick id → View dance.
+async function loadLatestAudit() {
+  let j = {};
+  try { j = await (await api('/api/audit')).json(); } catch (e) { j = {}; }
+  const ids = Array.isArray(j.ids) ? j.ids : [];
+  if (!ids.length) { await refreshAudit(); return; }
+  const sel = $('#audit-list');
+  sel.innerHTML = ids.map((id) => `<option value="${esc(id)}">${esc(fmtAuditID(id))}</option>`).join('');
+  sel.value = ids[0];
+  await loadAudit(ids[0], true);
+}
 async function refreshAuditRecent() {
   const el = $('#audit-recent');
   if (!el) return;
@@ -1856,6 +1869,29 @@ function renderAuditMemory(a) {
   const status = ragRow
     ? `<span class="audit-flag ok">injected</span> ${fmtNum(ragRow.tokens)} tokens${ragRow.evicted ? ` · −${ragRow.evicted} hit(s)` : ''}`
     : (mem.recall ? '<span class="audit-flag bad">recalled but evicted before sending</span>' : '<span class="audit-flag">not called</span>');
+  // Per-hit list (audit records written since the `items` field landed):
+  // score + truncated preview of each recalled chunk, in one scrollable
+  // container so long recalls are readable instead of clipped. Records
+  // written before that fall back to the old 160-char excerpt.
+  const items = Array.isArray(mem.items) ? mem.items : [];
+  let hitsHtml;
+  if (items.length) {
+    const rows = items.map((h, i) => {
+      const score = typeof h.score === 'number' ? h.score.toFixed(3) : '–';
+      return `<div class="audit-hit">
+        <div class="audit-hit-head"><span class="audit-flag">#${i + 1}</span><span class="meta">score ${esc(score)}</span></div>
+        <div class="audit-hit-text">${esc(h.text || '(empty)')}</div>
+      </div>`;
+    }).join('');
+    hitsHtml = `<details class="audit-hits" open>
+      <summary class="meta">${items.length} recalled hit(s), best score first — click to collapse</summary>
+      <div class="audit-hit-list">${rows}</div>
+    </details>`;
+  } else if (mem.excerpt) {
+    hitsHtml = `<details class="audit-hits"><summary class="meta">Recall preview (old record — full excerpt)</summary><pre class="audit-excerpt">${esc(mem.excerpt)}</pre></details>`;
+  } else {
+    hitsHtml = '<div class="meta">no recalled content stored in this record</div>';
+  }
   el.innerHTML = `<div class="audit-card-head"><div><b>Memory recall (mneme)</b><div class="meta">Retrieved once from the latest user message and injected as the RAG block.</div></div><div>${status}</div></div>
     <div class="audit-meta-grid">
       <div><span class="meta">Collection</span><div>${esc(mem.collection || '—')}</div></div>
@@ -1864,7 +1900,7 @@ function renderAuditMemory(a) {
     </div>
     ${mem.error ? `<div class="audit-flag bad" style="margin-top:8px">⚠ ${esc(mem.error)}</div>` : ''}
     ${mem.query ? `<div class="audit-query"><span class="meta">Query</span> ${esc(mem.query)}</div>` : ''}
-    ${mem.excerpt ? `<pre class="audit-excerpt">${esc(mem.excerpt)}</pre>` : ''}`;
+    ${hitsHtml}`;
 }
 async function loadAudit(id, allowRefresh) {
   const r = await api('/api/audit/' + encodeURIComponent(id));
@@ -1884,6 +1920,7 @@ async function loadAudit(id, allowRefresh) {
   if (meta) meta.textContent = `${a.id || id} · ${a.model || '?'} · ${(a.modules || []).length} module(s)`;
   await refreshAuditRecent();
 }
+$('#btn-audit-latest').onclick = () => asyncAction($('#btn-audit-latest'), loadLatestAudit);
 $('#btn-audit-list').onclick = refreshAudit;
 $('#btn-audit-view').onclick = viewAudit;
 
@@ -1932,29 +1969,10 @@ async function refreshDistillAudit() {
         $('#distill-audit-text').textContent = 'No distill runs recorded yet. The first run writes one file per attempt to data/audit.';
       }
     }
-    // Attempt history: meta.last_status only advances on success, so a failing
-    // run would otherwise look like "everything is fine" here.
-    const rec = $('#distill-audit-recent');
-    if (rec) {
-      const lines = (j.recent || []).map((e) => {
-        const t = (e.time || '').replace('T', ' ').replace(/\+\d\d:\d\d$/, '');
-        const f = e.fields || {};
-        const pick = [];
-        if (f.model) pick.push('model ' + f.model);
-        if (f.max_tokens != null) pick.push('max_tokens ' + f.max_tokens);
-        if (f.fresh_msgs != null) pick.push('msgs ' + f.fresh_msgs);
-        if (f.prompt_chars != null) pick.push('prompt ' + f.prompt_chars + 'c');
-        if (f.input_chars != null) pick.push('input ' + f.input_chars + 'c');
-        if (f.finish_reason) pick.push('finish ' + f.finish_reason);
-        if (f.completion != null) pick.push('completion ' + f.completion);
-        if (f.delta_len != null) pick.push('delta ' + f.delta_len);
-        if (f.reasoning_len != null) pick.push('reasoning ' + f.reasoning_len);
-        if (f.added != null) pick.push('added ' + f.added + 'd');
-        if (f.error) pick.push('error ' + f.error);
-        return `${t} [${e.level}] ${e.msg} — ${pick.join(' · ')}`;
-      });
-      rec.textContent = lines.length ? lines.join('\n') : '(no distill activity in the log ring yet)';
-    }
+    // Attempt history lives in the summary line above (meta.last_status only
+    // advances on success, so the raw log ring used to be the only place a
+    // failing run showed up; it was removed as noise — the summary already
+    // carries "latest attempt").
   } catch (e) {
     sum.textContent = 'Failed to load distilled-memory audit: ' + e.message;
   }

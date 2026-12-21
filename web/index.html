@@ -126,13 +126,14 @@
     <section class="page" id="page-audit">
       <h2>Audit <small>Every generation: how the context was assembled, what was kept or dropped, and the exact request/reply.</small></h2>
       <div class="row audit-toolbar">
+        <button id="btn-audit-latest" class="primary" title="Jump straight to the newest audit record">⤒ Latest</button>
         <button id="btn-audit-list">Refresh</button>
         <select id="audit-list"></select>
         <button id="btn-audit-view">View</button>
         <span id="audit-select-meta" class="meta"></span>
       </div>
-      <div id="audit-overview" class="glass audit-overview"></div>
       <div id="audit-modules" class="glass audit-card"></div>
+      <div id="audit-overview" class="glass audit-overview"></div>
       <div id="audit-memory" class="glass audit-card hidden"></div>
       <div id="audit-sanitize" class="glass audit-card hidden"></div>
       <pre id="audit" class="glass audit"></pre>
@@ -147,10 +148,6 @@
         <div id="distill-audit-summary" class="budget">—</div>
         <div id="distill-audit-params" class="meta"></div>
         <pre id="distill-audit-text" class="preview-text"></pre>
-        <details class="pad">
-          <summary class="meta">Recent distill log lines</summary>
-          <pre id="distill-audit-recent" class="preview-text"></pre>
-        </details>
       </div>
     </section>
     <!-- MEMORY -->
