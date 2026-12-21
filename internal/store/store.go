@@ -59,10 +59,12 @@ type Audit struct {
 	ReplyText   string         `json:"reply_text,omitempty"`
 	// Reasoning is the model's thinking payload (reasoning_content/reasoning),
 	// audit-only: never persisted to chat history or shown in the chat UI.
-	ReasoningText  string         `json:"reasoning_text,omitempty"`
-	ReasoningChars int            `json:"reasoning_chars,omitempty"`
-	Upstream       map[string]any `json:"upstream_usage,omitempty"`
-	Memory         map[string]any `json:"memory,omitempty"` // mcp recall: query/collection/hits/error
+	ReasoningText     string         `json:"reasoning_text,omitempty"`
+	ReasoningChars    int            `json:"reasoning_chars,omitempty"`
+	ReasoningTokens   int            `json:"reasoning_tokens,omitempty"`
+	ReasoningReported bool           `json:"reasoning_reported,omitempty"`
+	Upstream          map[string]any `json:"upstream_usage,omitempty"`
+	Memory            map[string]any `json:"memory,omitempty"` // mcp recall: query/collection/hits/error
 	// PromptText is the human-readable prompt actually sent to the provider,
 	// i.e. AFTER any context_sanitize cleaning. When the audit Sanitize block
 	// is present, PromptText == "what the model saw".
@@ -74,13 +76,14 @@ type Audit struct {
 
 // ModuleRow mirrors engine.ModuleUsage for storage.
 type ModuleRow struct {
-	ID     string `json:"id"`
-	Role   string `json:"role"`
-	Order  int    `json:"order"`
-	Level  int    `json:"level,omitempty"`
-	Tokens int    `json:"tokens"`
-	Cut    bool   `json:"truncated"`
-	Note   string `json:"dropped_note,omitempty"`
+	ID      string `json:"id"`
+	Role    string `json:"role"`
+	Order   int    `json:"order"`
+	Level   int    `json:"level,omitempty"`
+	Tokens  int    `json:"tokens"`
+	Cut     bool   `json:"truncated"`
+	Evicted int    `json:"evicted,omitempty"`
+	Note    string `json:"dropped_note,omitempty"`
 }
 
 // Store is a data-root wrapper.
@@ -370,24 +373,32 @@ func (s *Store) DropTrailingAssistant(session string) (lastUser ChatMessage, rem
 		}
 		return ChatMessage{}, nil, false, err
 	}
-	cut := len(all)
-	for cut > 0 && all[cut-1].Role == "assistant" {
-		cut--
-	}
-	removed = append(removed, all[cut:]...)
-	kept := all[:cut]
-	// The last user row can sit behind a transcript note (the /web_search
-	// record). The note stays — it is part of the transcript — but the turn
-	// it belongs to is still the user message.
-	for i := len(kept) - 1; i >= 0; i-- {
-		if kept[i].Role == "user" {
-			lastUser = kept[i]
-			hasUser = true
+	// Find the last user row. Transcript notes (web_search, distilled_memory,
+	// ...) and assistant rows may sit after it: a distillation can append a
+	// note after the assistant reply, which used to hide both the assistant
+	// and the user from this function.
+	ui := -1
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].Role == "user" {
+			ui = i
 			break
 		}
-		if !isNoteRole(kept[i].Role) {
-			break // something else is in the way; do not guess
+	}
+	if ui < 0 {
+		return ChatMessage{}, nil, false, nil
+	}
+	lastUser = all[ui]
+	hasUser = true
+	// Drop every assistant row after the last user (normally just the last
+	// reply, possibly several rows if a legacy retry left duplicates), but
+	// keep notes in place: they are part of the transcript/memory.
+	kept := make([]ChatMessage, 0, len(all))
+	for i, m := range all {
+		if i > ui && m.Role == "assistant" {
+			removed = append(removed, m)
+			continue
 		}
+		kept = append(kept, m)
 	}
 	if len(removed) == 0 {
 		return lastUser, nil, hasUser, nil

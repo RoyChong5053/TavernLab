@@ -203,3 +203,31 @@ func TestListAuditsSkipsDistillRuns(t *testing.T) {
 		t.Fatalf("ids = %v, want only the chat audit", ids)
 	}
 }
+
+func TestDropTrailingAssistantKeepsNoteAfterReply(t *testing.T) {
+	s := New(t.TempDir())
+	writeChat(t, s, "test",
+		`{"id":"u1","role":"user","text":"hi","time":"t"}`,
+		`{"id":"a1","role":"assistant","text":"hello","time":"t"}`,
+		`{"id":"n1","role":"distilled_memory","text":"[STATE] x","time":"t"}`,
+	)
+	lastUser, removed, hasUser, err := s.DropTrailingAssistant("test")
+	if err != nil || !hasUser {
+		t.Fatalf("hasUser=%v err=%v", hasUser, err)
+	}
+	if lastUser.ID != "u1" {
+		t.Fatalf("lastUser=%+v", lastUser)
+	}
+	if len(removed) != 1 || removed[0].ID != "a1" {
+		t.Fatalf("removed=%+v", removed)
+	}
+	all, _ := s.LoadAll("test")
+	if len(all) != 2 || all[0].ID != "u1" || all[1].ID != "n1" {
+		t.Fatalf("after drop: %+v", all)
+	}
+	// A second regenerate with no trailing assistant still finds the user.
+	u, rm, ok, err := s.DropTrailingAssistant("test")
+	if err != nil || !ok || u.ID != "u1" || len(rm) != 0 {
+		t.Fatalf("second drop: user=%+v removed=%+v ok=%v err=%v", u, rm, ok, err)
+	}
+}

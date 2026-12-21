@@ -355,11 +355,17 @@ func TestResolveMCPInjectsResponseVerbatim(t *testing.T) {
 	if rerr != nil {
 		t.Fatalf("unexpected recall error: %v", rerr)
 	}
-	if len(items) != 1 {
-		t.Fatalf("want a single verbatim item, got %d", len(items))
+	if len(items) != 2 {
+		t.Fatalf("want one evictable item per result (2), got %d", len(items))
 	}
-	if items[0].Text != payload {
-		t.Fatalf("injected text altered:\n got %q\nwant %q", items[0].Text, payload)
+	if !strings.Contains(items[0].Text, "记忆A") || !strings.Contains(items[1].Text, "记忆B") {
+		t.Fatalf("hit text altered: %+v", items)
+	}
+	if items[0].EvictRank != 0.931 || items[1].EvictRank != 0.812 {
+		t.Fatalf("scores not parsed: %+v", items)
+	}
+	if joined := items[0].Text + items[1].Text; strings.Contains(joined, "Found 2 results") {
+		t.Fatalf("preamble should not be sent as a hit: %q", joined)
 	}
 	if c, ok := info["chars"].(int); !ok || c != utf8.RuneCountInString(payload) {
 		t.Fatalf("audit info must report the payload rune count, got %v", info["chars"])
@@ -591,5 +597,24 @@ func TestToAuditCapturesReasoning(t *testing.T) {
 		[]byte(`{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`), nil, nil)
 	if rec.ReasoningText != "" || rec.ReasoningChars != 0 {
 		t.Fatalf("no-thinking reply must leave reasoning fields empty, got %q/%d", rec.ReasoningText, rec.ReasoningChars)
+	}
+}
+
+func TestParseRAGItemsFallback(t *testing.T) {
+	items := parseRAGItems("plain text without result markers")
+	if len(items) != 1 || items[0].Text != "plain text without result markers" {
+		t.Fatalf("fallback must preserve the whole text as one item: %+v", items)
+	}
+}
+
+func TestEffectiveMaxTokensClampsToWindowNotInputDeduction(t *testing.T) {
+	s := settings.Settings{ContextWindow: 32768, ReplyReserve: 8192, ReplyFloor: 1024}
+	res := engine.AssembleResult{Window: 32768, TotalTok: 16000, BudgetTok: 31744}
+	if got := effectiveMaxTokens(8192, s, res); got != 8192 {
+		t.Fatalf("output ceiling should stay 8192 when room allows: got %d", got)
+	}
+	res.TotalTok = 32000
+	if got := effectiveMaxTokens(8192, s, res); got != 32768-32000-128 {
+		t.Fatalf("should clamp to remaining window room: got %d", got)
 	}
 }

@@ -1,8 +1,13 @@
 // Package engine implements the Context Budget Engine.
 //
-// Design (2026-09-26: sliding-window rewrite):
-//   - context_window is the TOTAL budget (input + reply), SillyTavern-style.
-//     input_budget = context_window - reply_reserve.
+// Design (2026-12-21: input/output decoupled):
+//   - context_window is the model's real total window (input + output share it).
+//   - The input budget is context_window - reply_floor, where reply_floor is a
+//     tiny guard (default 1024), NOT the full reply ceiling. Output max_tokens
+//     is decided per request from the remaining room, so a model is never cut
+//     short up-front to reserve space that this turn may not use.
+//   - Thinking/reasoning is output-side telemetry: it is never counted as input
+//     and never evicts input blocks.
 //   - Every block carries a Level:
 //   - L1 LevelLocked  : never trimmed. If L1 alone exceeds input_budget the
 //     result is Overflow (a system error), never a silent send.
@@ -72,18 +77,18 @@ type Budget struct {
 	Min int `json:"min,omitempty"`
 }
 
-// ContextConfig is the global budget. Window is the total context (input +
-// reply) and ReplyReserve is what is held back for the model's answer; the
-// input budget the sliding window fills is Window - ReplyReserve.
+// ContextConfig is the global budget. Window is the model's total context
+// (input + output). ReplyFloor is the small guard kept free for generation;
+// the input budget the sliding window fills is Window - ReplyFloor.
 type ContextConfig struct {
 	Window          int `json:"context_window"`
-	ReplyReserve    int `json:"reply_reserve"`
+	ReplyFloor      int `json:"reply_floor"`
 	HistoryMinTurns int `json:"history_min_turns"`
 }
 
-// DefaultConfig: 16k total window, 4k reply, keep at least 4 rounds of chat.
+// DefaultConfig: 16k total window, 1k minimum output guard, keep >= 4 rounds.
 func DefaultConfig() ContextConfig {
-	return ContextConfig{Window: 16384, ReplyReserve: 4096, HistoryMinTurns: 4}
+	return ContextConfig{Window: 16384, ReplyFloor: 1024, HistoryMinTurns: 4}
 }
 
 // Message is an OpenAI-style chat message. ImageTokens carries the estimated
@@ -123,6 +128,7 @@ type ModuleUsage struct {
 	Level       int    `json:"level"`
 	Tokens      int    `json:"tokens"`
 	Truncated   bool   `json:"truncated"`
+	Evicted     int    `json:"evicted,omitempty"` // number of items dropped from this list module
 	DroppedNote string `json:"dropped_note,omitempty"`
 }
 
@@ -146,10 +152,10 @@ type AssembleResult struct {
 // It is only populated when Sanitize is enabled; audit renders it so the
 // operator can verify the cleaning is correct (not over- or under-stripping).
 type SanitizeReport struct {
-	Enabled      bool                       `json:"enabled"`
-	TotalDropped int                        `json:"total_dropped"`
-	ByCategory   map[string]int             `json:"by_category"`
-	PerMessage   []SanitizeReportItem       `json:"per_message,omitempty"`
+	Enabled      bool                 `json:"enabled"`
+	TotalDropped int                  `json:"total_dropped"`
+	ByCategory   map[string]int       `json:"by_category"`
+	PerMessage   []SanitizeReportItem `json:"per_message,omitempty"`
 }
 
 // SanitizeReportItem is one before/after sample for a single emitted turn.
@@ -256,8 +262,8 @@ func Assemble(in Input) AssembleResult {
 	if cfg.Window <= 0 {
 		cfg.Window = 16384
 	}
-	if cfg.ReplyReserve < 0 {
-		cfg.ReplyReserve = 0
+	if cfg.ReplyFloor < 0 {
+		cfg.ReplyFloor = 0
 	}
 	minTurns := cfg.HistoryMinTurns
 	if minTurns <= 0 {
@@ -265,7 +271,7 @@ func Assemble(in Input) AssembleResult {
 	}
 	minMsgs := minTurns * 2
 
-	inputBudget := cfg.Window - cfg.ReplyReserve
+	inputBudget := cfg.Window - cfg.ReplyFloor
 	if inputBudget < 0 {
 		inputBudget = 0
 	}
@@ -496,6 +502,36 @@ func Assemble(in Input) AssembleResult {
 		bi.keep[bii] = false
 		cur -= bi.tok[bii]
 	}
+	// Re-add pass: eviction is greedy and indivisible, so it can end below the
+	// target with just-evicted items that still fit the leftover headroom.
+	// Fill that room with the most valuable evicted items (higher priority
+	// tier first, then higher rank) so budget is never left unused while an
+	// item we could have kept stays dropped.
+	if cur < target {
+		for {
+			var bi *l2List
+			bii := -1
+			bestP := -1
+			bestER := -1.0
+			for _, id := range l2order {
+				l := l2byID[id]
+				for i := range l.items {
+					if l.keep[i] || l.tok[i] > target-cur {
+						continue
+					}
+					er := l.rank[i] * l.weight
+					if bi == nil || l.priority > bestP || (l.priority == bestP && er > bestER) {
+						bi, bii, bestP, bestER = l, i, l.priority, er
+					}
+				}
+			}
+			if bi == nil {
+				break
+			}
+			bi.keep[bii] = true
+			cur += bi.tok[bii]
+		}
+	}
 	l2Kept := cur
 	if cur > target {
 		overflow = true
@@ -561,7 +597,13 @@ func Assemble(in Input) AssembleResult {
 				}
 				if any {
 					total += kept
-					usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(LevelTrim), Tokens: kept, Truncated: kept < l.sumAll})
+					ev := 0
+					for i := range l.items {
+						if !l.keep[i] {
+							ev++
+						}
+					}
+					usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(LevelTrim), Tokens: kept, Truncated: kept < l.sumAll, Evicted: ev})
 				}
 				continue
 			}
@@ -576,7 +618,7 @@ func Assemble(in Input) AssembleResult {
 				tk := EstimateTokens(content)
 				msgs = append(msgs, Message{Role: b.Role, Content: content})
 				total += tk
-				usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(LevelTrim), Tokens: tk, Truncated: len(parts) < len(l.items)})
+				usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(LevelTrim), Tokens: tk, Truncated: len(parts) < len(l.items), Evicted: len(l.items) - len(parts)})
 				writeHeader(id, b.Order)
 				sb.WriteString(content + "\n\n")
 			} else if l.sumAll > 0 {

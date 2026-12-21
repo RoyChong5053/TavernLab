@@ -15,7 +15,7 @@ const store = {
 
 const settings = Object.assign(
   {
-    context_window: 16384, reply_reserve: 4096, history_min_turns: 4,
+    context_window: 16384, reply_reserve: 4096, reply_floor: 1024, history_min_turns: 4,
     rerank_url: 'http://127.0.0.1:11437', char: 'Leer乐儿', model: '',
     stream: false, visible_turns: 10, user_name: 'RoyChong', avatar_px: 88,
     chat_measure: 800, composer_lines: 9,
@@ -826,6 +826,7 @@ function ctxCfg() {
   return {
     context_window: settings.context_window,
     reply_reserve: settings.reply_reserve,
+    reply_floor: settings.reply_floor,
     history_min_turns: settings.history_min_turns,
   };
 }
@@ -1284,10 +1285,11 @@ async function send(regen = false) {
   // A pending /web_search chip travels with a message; the chip alone is not
   // a turn, so there has to be something to send.
   if (!regen && !text && !imgs.length) return;
+  let regenRemoved = null;
   if (regen) {
     const ais = [...document.querySelectorAll('#chat .msg.ai')];
     const last = ais.pop();
-    if (last) last.remove(); // replaced by the streamed reply
+    if (last) { regenRemoved = last; last.remove(); } // restored below if the request fails
   } else {
     addMsg('user', text || '(image)', null, imgs);
   }
@@ -1363,7 +1365,7 @@ async function send(regen = false) {
       pendingAssistant = null;
       setPending(false);
       if (streamError) toast('Upstream stream interrupted, reply may be incomplete: ' + streamError, 'err', 6000);
-      else if (finishReason === 'length') toast('Reply truncated at the generation limit (finish=length) — raise Reply reserve', 'err', 5000);
+      else if (finishReason === 'length') toast('Reply truncated at the generation limit (finish=length) — raise Output ceiling', 'err', 5000);
       else if (finishReason === 'content_filter') toast('Reply cut by content filter (finish=content_filter)', 'err', 5000);
       if (full.trim()) classifyAndBadge(full, box);
       return;
@@ -1377,7 +1379,7 @@ async function send(regen = false) {
     }
     const reply = j.choices?.[0]?.message?.content || '(no content)';
     const finish = j.choices?.[0]?.finish_reason || '';
-    if (finish === 'length') toast('Reply truncated (finish=length) — raise Reply reserve', 'err', 4200);
+    if (finish === 'length') toast('Reply truncated (finish=length) — raise Output ceiling', 'err', 4200);
     else if (finish === 'content_filter') toast('Reply cut by content filter (finish=content_filter)', 'err', 4200);
     // SSE may have already rendered this reply (server publishes before our HTTP
     // response lands); only add the bubble if it isn't already the last one.
@@ -1398,6 +1400,10 @@ async function send(regen = false) {
   } catch (e) {
     setPending(false);
     pendingAssistant = null;
+    if (regenRemoved && !regenRemoved.isConnected) {
+      const cb = chatBox();
+      if (cb) cb.appendChild(regenRemoved);
+    }
     const box = addMsg('assistant', '⚠ Send failed: ' + (e.message || e), 'err');
     const btn = document.createElement('button');
     btn.className = 'retry';
@@ -1491,9 +1497,44 @@ $('#btn-archive').onclick = async () => {
 
 /* ---------- audit: dry-run compile + per-generation replay ---------- */
 function esc(s) { return String(s ?? '').replace(/</g, '&lt;'); }
-function moduleTable(rows) {
-  return `<table><tr><th>module</th><th>tier</th><th>role</th><th>tokens</th><th>cut</th><th>note</th></tr>` +
-    rows.map((b) => `<tr><td>${esc(b.id)}</td><td>L${b.level || '?'}</td><td>${esc(b.role)}</td><td>${b.tokens}</td><td>${b.truncated ? '✂' : ''}</td><td class="meta">${esc(b.note || '')}</td></tr>`).join('') + `</table>`;
+function tierBadge(level) {
+  if (level === 1) return '<span class="tier-badge l1">L1 · Locked</span>';
+  if (level === 2) return '<span class="tier-badge l2">L2 · Trim</span>';
+  if (level === 3) return '<span class="tier-badge l3">L3 · Elastic</span>';
+  return `<span class="tier-badge">L${esc(level || '?')}</span>`;
+}
+function pctWidth(n, d) {
+  if (!d || d <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((n / d) * 1000) / 10));
+}
+function moduleTable(rows, budget) {
+  const list = [...(rows || [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const total = list.reduce((sum, b) => sum + (+b.tokens || 0), 0);
+  const body = list.map((b, i) => {
+    const share = pctWidth(b.tokens, budget || total);
+    const flags = [];
+    if (b.truncated) flags.push('trimmed');
+    if (b.evicted) flags.push(`−${b.evicted} item${b.evicted > 1 ? 's' : ''}`);
+    if (b.note) flags.push(b.note);
+    const state = flags.length
+      ? `<span class="audit-flag warn">${esc(flags.join(' · '))}</span>`
+      : '<span class="audit-flag ok">kept</span>';
+    return `<tr>
+      <td class="num">${i + 1}</td>
+      <td><b>${esc(b.id)}</b></td>
+      <td>${tierBadge(b.level)}</td>
+      <td class="meta">${esc(b.role || '')}</td>
+      <td class="num">${fmtNum(b.tokens)}</td>
+      <td><div class="share-bar"><span style="width:${share}%"></span></div><span class="meta">${share}%</span></td>
+      <td>${state}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="audit-card-head"><div><b>Prompt modules</b><div class="meta">What was actually sent, in order. Token share is relative to the input budget.</div></div></div>
+    <div class="audit-table-wrap"><table class="audit-table">
+      <thead><tr><th>#</th><th>Module</th><th>Tier</th><th>Role</th><th class="num">Tokens</th><th>Share of input</th><th>State</th></tr></thead>
+      <tbody>${body || '<tr><td colspan="7" class="meta">No modules in this record.</td></tr>'}</tbody>
+      <tfoot><tr><td colspan="4"></td><td class="num"><b>${fmtNum(total)}</b></td><td colspan="2" class="meta">sum of sent modules</td></tr></tfoot>
+    </table></div>`;
 }
 function fmtNum(n) {
   return Number(n || 0).toLocaleString('en-US');
@@ -1507,8 +1548,10 @@ function renderSanitizePanel(san) {
   if (!el) return;
   if (!san || !san.enabled) {
     el.innerHTML = '';
+    el.classList.add('hidden');
     return;
   }
+  el.classList.remove('hidden');
   const cats = san.by_category || {};
   const catLine = Object.keys(cats)
     .map((k) => `${esc(k)}: ${fmtNum(cats[k])}`)
@@ -1531,9 +1574,9 @@ function renderSanitizePanel(san) {
     })
     .join('');
   el.innerHTML =
-    `<b>Symbol cleaning</b> · stripped <b>${fmtNum(san.total_dropped)}</b> symbol(s)` +
-    `<br>${catHtml}` +
-    `<div class="meta">${edited.length} turn(s) edited; below = before (raw) → after (what the model saw). chat.jsonl keeps the raw text.</div>` +
+    `<div class="audit-card-head"><div><b>Symbol cleaning</b><div class="meta">stripped <b>${fmtNum(san.total_dropped)}</b> symbol(s) from the API context; chat.jsonl keeps the raw text.</div></div></div>` +
+    `${catHtml}` +
+    `<div class="meta">${edited.length} turn(s) edited; below = before (raw) → after (what the model saw).</div>` +
     (rows ? `<div class="san-list">${rows}</div>` : `<div class="meta">no stripped turns in this batch</div>`);
 }
 // Audit ids are timestamps: 20261026-063858.661. The dropdown shows them in a
@@ -1650,10 +1693,12 @@ async function refreshAudit() {
   const ids = Array.isArray(j.ids) ? j.ids : [];
   sel.innerHTML = ids.map((id) => `<option value="${esc(id)}">${esc(fmtAuditID(id))}</option>`).join('');
   if (!ids.length) {
-    $('#audit-summary').textContent = '';
+    $('#audit-overview').innerHTML = '<div class="audit-empty">No audit records on disk. If you just moved data/audit away with rclone, this is expected — Refresh re-reads the folder every time.</div>';
     $('#audit-modules').innerHTML = '';
-    $('#audit-sanitize').innerHTML = '';
-    $('#audit').textContent = 'No audit records on disk. If you just moved data/audit away with rclone, this is expected — Refresh re-reads the folder every time.';
+    $('#audit-modules').classList.add('hidden');
+    $('#audit-memory').classList.add('hidden');
+    $('#audit-sanitize').classList.add('hidden');
+    $('#audit').textContent = '';
     return;
   }
   sel.value = ids.includes(prev) ? prev : ids[0];
@@ -1663,6 +1708,162 @@ async function viewAudit() {
   const id = $('#audit-list').value;
   if (id) await loadAudit(id, true);
 }
+async function refreshAuditRecent() {
+  const el = $('#audit-recent');
+  if (!el) return;
+  let rows = [];
+  try { rows = ((await (await api('/api/audit/recent?limit=15')).json()).rows) || []; } catch (e) { rows = []; }
+  if (!rows.length) { el.innerHTML = '<div class="meta">No recent turns.</div>'; return; }
+  const selId = $('#audit-list').value;
+  const html = rows.map((r) => {
+    const mem = r.memory || {};
+    const memLabel = mem.enabled
+      ? (mem.error ? '⚠ error' : (mem.recall ? `${fmtNum(mem.hits || 0)} hits · ${fmtNum(mem.chars || 0)}c` : 'none'))
+      : 'off';
+    const used = r.total_tokens || 0;
+    const budget = r.budget_tokens || 0;
+    const pct = pctWidth(used, budget);
+    const over = r.overflow || (budget > 0 && used > budget);
+    const drop = (r.dropped || []).filter((d) => !/web_search \(unresolved\)/.test(d));
+    const fin = r.finish || '?';
+    return `<tr data-audit-id="${esc(r.id)}" class="${r.id === selId ? 'on' : ''}">
+      <td class="nowrap">${esc(fmtAuditID(r.id).slice(5, 16))}</td>
+      <td>${esc(r.model || '?')}</td>
+      <td><div class="share-bar wide"><span class="${over ? 'over' : ''}" style="width:${Math.min(100, pct)}%"></span></div><span class="meta">${fmtNum(used)} / ${fmtNum(budget)}${over ? ' · ⚠ over' : ''}</span></td>
+      <td class="num">${r.actual_tokens ? fmtNum(r.actual_tokens) : '—'}</td>
+      <td class="num">${r.completion_tokens ? fmtNum(r.completion_tokens) : '—'}</td>
+      <td class="num">${(r.reasoning_chars || r.reasoning_tokens) ? fmtNum(r.reasoning_tokens || r.reasoning_chars) + (r.reasoning_tokens ? 't' : 'c') : '—'}</td>
+      <td><span class="audit-flag ${mem.error ? 'warn' : 'ok'}">${esc(memLabel)}</span></td>
+      <td class="meta">${esc(drop.join(', ') || '—')}</td>
+      <td><span class="audit-flag ${fin === 'stop' ? 'ok' : 'warn'}">${esc(fin)}</span></td>
+    </tr>`;
+  }).join('');
+  el.innerHTML = `<div class="audit-table-wrap"><table class="audit-table audit-recent-table">
+    <thead><tr><th>Time</th><th>Model</th><th>Input / budget</th><th class="num">Actual in</th><th class="num">Out</th><th class="num">Think</th><th>Memory</th><th>Dropped</th><th>Finish</th></tr></thead>
+    <tbody>${html}</tbody>
+  </table></div>`;
+  el.querySelectorAll('tr[data-audit-id]').forEach((tr) => {
+    tr.onclick = async () => {
+      const id = tr.dataset.auditId;
+      const sel = $('#audit-list');
+      if ([...sel.options].some((o) => o.value === id)) sel.value = id;
+      await loadAudit(id, true);
+    };
+  });
+}
+function renderAuditOverview(a, modelCount) {
+  const mem = a.memory || {};
+  const up = a.upstream_usage || {};
+  const est = a.estimate_tokens ?? a.total_tokens ?? 0;
+  const act = a.actual_tokens || up.prompt_tokens || 0;
+  const comp = a.completion_tokens || up.completion_tokens || 0;
+  const used = a.total_tokens || 0;
+  const budget = a.budget_tokens || 0;
+  const windowTok = a.window || 0;
+  const headroom = Math.max(0, budget - used);
+  const over = a.overflow || (budget > 0 && used > budget);
+  const fin = a.finish_reason || '';
+  const finOk = fin === 'stop';
+  const thinkChars = a.reasoning_chars || 0;
+  const thinkTok = a.reasoning_tokens || 0;
+  const thinkReported = a.reasoning_reported || thinkTok > 0 || !!a.reasoning_text;
+  const thinkLabel = thinkReported
+    ? `${thinkTok ? fmtNum(thinkTok) + ' tokens' : 'tokens not reported'}${thinkChars ? ' · ' + fmtNum(thinkChars) + ' chars' : ''}`
+    : 'not reported by provider';
+  const modules = [...(a.modules || [])].sort((x, y) => (x.order ?? 0) - (y.order ?? 0));
+  const segColors = ['#7dd3fc', '#a78bfa', '#34d399', '#fbbf24', '#fb923c', '#f472b6', '#60a5fa'];
+  const segHtml = modules.map((m, i) => {
+    const w = pctWidth(m.tokens, budget || used || 1);
+    return `<span class="seg" style="width:${w}%;background:${segColors[i % segColors.length]}" title="${esc(m.id)} · ${fmtNum(m.tokens)} tokens (${w}%)"></span>`;
+  }).join('');
+  const ragKept = modules.some((m) => m.id === 'rag');
+  const recAll = mem.enabled ? (mem.recall ? `<span class="audit-flag ok">recalled</span> ${fmtNum(mem.hits || 0)} hit(s) · ${fmtNum(mem.chars || 0)} chars${ragKept ? ' · injected' : ' · <b>evicted</b>'}` : '<span class="audit-flag">no recall set</span>') : '<span class="audit-flag">disabled</span>';
+  const dropped = (a.dropped || []).filter(Boolean);
+  const droppedHtml = dropped.length
+    ? dropped.map((d) => `<span class="drop-chip${/evicted/.test(d) ? ' bad' : ''}">${esc(d)}</span>`).join('')
+    : '<span class="meta">none</span>';
+  return `
+  <div class="audit-ov-head">
+    <div>
+      <div class="audit-ov-title">Context Overview <span class="meta">${esc((a.id || '').replace('-', ' '))}</span></div>
+      <div class="audit-ov-sub">${esc(a.model || '?')} · ${esc(a.time || '')}</div>
+    </div>
+    <div class="audit-ov-badges">
+      <span class="audit-flag ${finOk ? 'ok' : 'warn'}">finish ${esc(fin || '?')}</span>
+      <span class="audit-flag ${over ? 'bad' : 'ok'}">${over ? 'over input budget' : 'within input budget'}</span>
+    </div>
+  </div>
+  <div class="audit-stats">
+    <div class="audit-stat ${over ? 'bad' : ''}">
+      <div class="stat-k">Input tokens</div>
+      <div class="stat-v">${fmtNum(used)} <span class="stat-of">/ ${fmtNum(budget)}</span></div>
+      <div class="stat-s">estimate ${fmtNum(est)} · upstream actual ${act ? fmtNum(act) : '—'} · ${pctWidth(used, budget)}%</div>
+    </div>
+    <div class="audit-stat">
+      <div class="stat-k">Headroom</div>
+      <div class="stat-v">${fmtNum(headroom)}</div>
+      <div class="stat-s">unused input budget this turn</div>
+    </div>
+    <div class="audit-stat">
+      <div class="stat-k">Output</div>
+      <div class="stat-v">${comp ? fmtNum(comp) : '—'} <span class="stat-of">tok</span></div>
+      <div class="stat-s">max_tokens ${fmtNum(a.max_tokens || 0)} · ${comp ? 'completion (incl. thinking if provider reports it)' : 'no usage reported'}</div>
+    </div>
+    <div class="audit-stat">
+      <div class="stat-k">Thinking</div>
+      <div class="stat-v small">${esc(thinkLabel)}</div>
+      <div class="stat-s">output-side only, never counted as input</div>
+    </div>
+    <div class="audit-stat">
+      <div class="stat-k">Context window</div>
+      <div class="stat-v">${fmtNum(windowTok)} <span class="stat-of">tok</span></div>
+      <div class="stat-s">input budget = window − reply floor (${fmtNum(Math.max(0, windowTok - budget))})</div>
+    </div>
+    <div class="audit-stat">
+      <div class="stat-k">Memory (mneme)</div>
+      <div class="stat-v small">${recAll}</div>
+      <div class="stat-s">${mem.query ? 'query: “' + esc(String(mem.query).slice(0, 80)) + '”' : 'no query'}</div>
+    </div>
+  </div>
+  <div class="audit-bar" title="input tokens by module">${segHtml}<span class="seg rest" style="width:${pctWidth(headroom, budget || used || 1)}%"></span></div>
+  <div class="audit-bar-legend"><span class="meta">${used} used · ${headroom} free</span><span class="meta">segments = sent modules</span></div>
+  <div class="audit-dropped"><b>Dropped / trimmed:</b> ${droppedHtml}</div>
+  <div class="audit-policy">
+    <b>How TavernLab manages this context</b>
+    <div class="policy-grid">
+      <div><span class="policy-k">Budget</span> Input budget = context window − reply floor. Output <code>max_tokens</code> is clamped afterwards to <code>window − input</code>; the output ceiling is no longer deducted from input.</div>
+      <div><span class="policy-k">L1 · Locked</span> time_anchor, system, character and distilled_state are always sent; they are never trimmed.</div>
+      <div><span class="policy-k">L2 · Trim</span> RAG recall is itemised per hit — the best hits have a floor and stay online, weakest extra hits are evicted first. Oldest chat turns are then trimmed (newest N turns protected), then old diary entries (newest day protected).</div>
+      <div><span class="policy-k">L3 · Elastic</span> Experimental blocks are dropped entirely before any L2 item. Thinking is audit-only telemetry and never consumes the input budget.</div>
+    </div>
+  </div>
+  <div class="audit-card-head" style="margin-top:14px"><div><b>Recent turns</b><div class="meta">Context management status per generation — click any row to inspect it above.</div></div></div>
+  <div id="audit-recent"><div class="meta">Loading…</div></div>`;
+}
+function renderAuditMemory(a) {
+  const el = $('#audit-memory');
+  const mem = a.memory || {};
+  if (!el) return;
+  if (!mem.enabled && !mem.collection) {
+    el.innerHTML = '';
+    el.classList.add('hidden');
+    return;
+  }
+  el.classList.remove('hidden');
+  const ragRow = (a.modules || []).find((m) => m.id === 'rag');
+  const status = ragRow
+    ? `<span class="audit-flag ok">injected</span> ${fmtNum(ragRow.tokens)} tokens${ragRow.evicted ? ` · −${ragRow.evicted} hit(s)` : ''}`
+    : (mem.recall ? '<span class="audit-flag bad">recalled but evicted before sending</span>' : '<span class="audit-flag">not called</span>');
+  el.innerHTML = `<div class="audit-card-head"><div><b>Memory recall (mneme)</b><div class="meta">Retrieved once from the latest user message and injected as the RAG block.</div></div><div>${status}</div></div>
+    <div class="audit-meta-grid">
+      <div><span class="meta">Collection</span><div>${esc(mem.collection || '—')}</div></div>
+      <div><span class="meta">Hits / chars</span><div>${fmtNum(mem.hits || 0)} hit(s) · ${fmtNum(mem.chars || 0)} chars</div></div>
+      <div><span class="meta">Recall enabled</span><div>${mem.enabled ? 'yes' : 'no'}${mem.recall === false ? ' · no collection' : ''}</div></div>
+    </div>
+    ${mem.error ? `<div class="audit-flag bad" style="margin-top:8px">⚠ ${esc(mem.error)}</div>` : ''}
+    ${mem.query ? `<div class="audit-query"><span class="meta">Query</span> ${esc(mem.query)}</div>` : ''}
+    ${mem.excerpt ? `<pre class="audit-excerpt">${esc(mem.excerpt)}</pre>` : ''}`;
+}
 async function loadAudit(id, allowRefresh) {
   const r = await api('/api/audit/' + encodeURIComponent(id));
   if (!r.ok) {
@@ -1671,26 +1872,15 @@ async function loadAudit(id, allowRefresh) {
     return;
   }
   const a = await r.json();
-  const mem = a.memory || {};
-  const up = a.upstream_usage || {};
-  const est = a.estimate_tokens ?? a.total_tokens;
-  const act = a.actual_tokens || up.prompt_tokens || 0;
-  const comp = a.completion_tokens || up.completion_tokens || 0;
-  const fin = a.finish_reason || '';
-  const truncWarn = fin === 'length' ? ' · <span style="color:#ffb4b4">⚠ reply truncated (finish=length) — raise Reply reserve</span>' : '';
-  const overWarn = a.overflow ? ' · <span style="color:#ffb4b4">⚠ OVERFLOW (over input budget)</span>' : '';
-  const memTxt = mem.enabled
-    ? `Memory: ${esc(mem.collection || '')} · query="${esc((mem.query || '').slice(0, 60))}" · ${mem.chars ?? 0} chars${mem.error ? ' · ⚠ ' + esc(mem.error) : ''}`
-    : 'Memory: disabled';
-  $('#audit-summary').innerHTML =
-    `<b>${a.total_tokens}</b> / ${a.budget_tokens} input tokens (estimate ${est} vs actual ${act || '?'}` +
-    `${comp ? ' · completion ' + comp : ''}${a.reasoning_chars ? ' · thinking ' + fmtNum(a.reasoning_chars) + ' chars' : ''} · max_tokens ${a.max_tokens || '?'}${fin ? ' · finish=' + esc(fin) : ''}` +
-    `) · window ${a.window ? Math.round(a.window / 1024) + 'k' : '?'} · dropped: ${esc((a.dropped || []).join(', ') || 'none')}` +
-    `${truncWarn}${overWarn}<br>${memTxt}` +
-    `<br><span class="meta">Sliding window: input budget = window − reply reserve. L1 is never trimmed; L3 is dropped first; L2 is evicted by tier (RAG drops the lowest score, chat drops the oldest, keeping the floor).</span>`;
-  $('#audit-modules').innerHTML = moduleTable(a.modules || []);
+  $('#audit-overview').innerHTML = renderAuditOverview(a);
+  $('#audit-modules').innerHTML = moduleTable(a.modules || [], a.budget_tokens || 0);
+  $('#audit-modules').classList.remove('hidden');
+  renderAuditMemory(a);
   renderSanitizePanel(a.sanitize);
   $('#audit').textContent = renderChatAuditText(a);
+  const meta = $('#audit-select-meta');
+  if (meta) meta.textContent = `${a.id || id} · ${a.model || '?'} · ${(a.modules || []).length} module(s)`;
+  await refreshAuditRecent();
 }
 $('#btn-audit-list').onclick = refreshAudit;
 $('#btn-audit-view').onclick = viewAudit;
@@ -2275,6 +2465,7 @@ async function loadServerSettings() {
     if (s.rerank_url) $('#set-rerank').value = s.rerank_url;
     if (s.context_window) settings.context_window = s.context_window;
     if (s.reply_reserve) settings.reply_reserve = s.reply_reserve;
+    if (s.reply_floor) settings.reply_floor = s.reply_floor;
     if (s.history_min_turns) settings.history_min_turns = s.history_min_turns;
     if (s.sanitize_enabled) settings.sanitize_enabled = true;
     store.set('settings', settings);
@@ -2497,6 +2688,7 @@ $('#set-model').onchange = (e) => setChatModel(e.target.value, true);
 function fillSettingsForm() {
   $('#set-window').value = settings.context_window || 16384;
   $('#set-reserve').value = settings.reply_reserve || 4096;
+  if ($('#set-reply-floor')) $('#set-reply-floor').value = settings.reply_floor || 1024;
   $('#set-uiscale').value = settings.ui_scale || 100;
   $('#set-minrounds').value = settings.history_min_turns || 4;
   $('#set-sanitize').checked = !!settings.sanitize_enabled;
@@ -2516,8 +2708,9 @@ function fillSettingsForm() {
   applyTheme();
 }
 async function saveSettings(silent) {
-  settings.context_window = Math.min(131072, Math.max(2048, +$('#set-window').value || 16384));
+  settings.context_window = Math.min(2000000, Math.max(2048, +$('#set-window').value || 16384));
   settings.reply_reserve = Math.min(65536, Math.max(256, +$('#set-reserve').value || 4096));
+  settings.reply_floor = Math.min(8192, Math.max(128, +($('#set-reply-floor')?.value || 1024)));
   settings.ui_scale = Math.min(150, Math.max(80, +$('#set-uiscale').value || 100));
   settings.history_min_turns = Math.min(50, Math.max(1, +$('#set-minrounds').value || 4));
   settings.rerank_url = $('#set-rerank').value.trim() || settings.rerank_url;
@@ -2546,6 +2739,7 @@ async function saveSettings(silent) {
     user_name: settings.user_name,
     context_window: settings.context_window,
     reply_reserve: settings.reply_reserve,
+    reply_floor: settings.reply_floor,
     history_min_turns: settings.history_min_turns,
     chat_model: settings.model || '',
     context_sanitize: { enabled: $('#set-sanitize').checked },

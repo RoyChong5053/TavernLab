@@ -466,3 +466,71 @@ body[data-theme="tavern-glass"] .msg.user{background:linear-gradient(180deg,rgba
 #page-memory .form .row > label{display:flex;flex-direction:row;align-items:center;width:auto;gap:6px}
 #page-memory .form textarea{width:100%;resize:vertical}
 #page-memory .form select{width:auto;min-width:200px}
+/* ---------- audit overview / report ---------- */
+.audit-toolbar{margin-bottom:2px}
+.audit-overview{padding:14px 16px;display:flex;flex-direction:column;gap:12px}
+.audit-ov-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}
+.audit-ov-title{font-size:15px;font-weight:700;letter-spacing:.01em}
+.audit-ov-sub{font-size:12px;color:var(--mut);margin-top:2px}
+.audit-ov-badges{display:flex;gap:6px;flex-wrap:wrap}
+.audit-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.audit-stat{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:rgba(0,0,0,.18);min-width:0}
+.audit-stat.bad{border-color:rgba(255,120,120,.55);background:rgba(255,80,80,.08)}
+.stat-k{font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--mut);font-weight:600}
+.stat-v{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.35;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat-v.small{font-size:13px;font-weight:600;white-space:normal}
+.stat-of{font-size:12px;font-weight:500;color:var(--mut)}
+.stat-s{font-size:11px;color:var(--mut);line-height:1.4;margin-top:3px;word-break:break-word}
+.audit-flag{display:inline-block;font-size:11px;font-weight:600;border-radius:999px;padding:1px 8px;border:1px solid var(--line);color:var(--mut);white-space:nowrap}
+.audit-flag.ok{color:#86efac;border-color:rgba(134,239,172,.4);background:rgba(134,239,172,.08)}
+.audit-flag.warn{color:#fcd34d;border-color:rgba(252,211,77,.4);background:rgba(252,211,77,.08)}
+.audit-flag.bad{color:#fca5a5;border-color:rgba(252,165,165,.45);background:rgba(252,165,165,.1)}
+.audit-bar{display:flex;height:12px;border-radius:999px;overflow:hidden;background:rgba(255,255,255,.08);border:1px solid var(--line)}
+.audit-bar .seg{display:block;height:100%;min-width:0;transition:width .2s ease}
+.audit-bar .seg.rest{background:repeating-linear-gradient(45deg,rgba(255,255,255,.06),rgba(255,255,255,.06) 4px,transparent 4px,transparent 8px)}
+.audit-bar-legend{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:-6px}
+.audit-dropped{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px}
+.drop-chip{font-size:11px;border:1px solid var(--line);border-radius:999px;padding:1px 8px;color:var(--mut);background:rgba(255,255,255,.04)}
+.drop-chip.bad{color:#fca5a5;border-color:rgba(252,165,165,.4);background:rgba(252,165,165,.08)}
+.audit-policy{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:rgba(125,211,252,.05);font-size:12px;line-height:1.55}
+.audit-policy > b{display:block;margin-bottom:6px;font-size:12px;color:var(--acc)}
+.policy-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 14px}
+.policy-grid>div{color:var(--mut)}
+.policy-k{display:inline-block;font-weight:700;color:var(--txt);margin-right:4px}
+.audit-policy code{font-size:11px;background:rgba(255,255,255,.08);border-radius:4px;padding:0 4px;color:var(--txt)}
+.audit-card{padding:12px 14px}
+.audit-card.hidden{display:none!important}
+.audit-card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;flex-wrap:wrap}
+.audit-card-head > div > b{font-size:13px}
+.audit-card-head .meta{line-height:1.45}
+.audit-table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px}
+.audit-table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+.audit-table th{font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--mut);font-weight:600;text-align:left;padding:7px 9px;background:rgba(255,255,255,.04);white-space:nowrap}
+.audit-table td{padding:7px 9px;border-top:1px solid var(--line);vertical-align:middle}
+.audit-table tfoot td{padding:6px 9px;border-top:1px solid var(--line);background:rgba(255,255,255,.03)}
+.audit-table .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.audit-table .nowrap{white-space:nowrap}
+.audit-table tbody tr:hover{background:rgba(255,255,255,.045)}
+.audit-recent-table tbody tr{cursor:pointer}
+.audit-recent-table tbody tr.on{background:rgba(125,211,252,.12);box-shadow:inset 3px 0 0 var(--acc)}
+.tier-badge{display:inline-block;font-size:10.5px;font-weight:600;border-radius:6px;padding:1px 6px;border:1px solid var(--line);white-space:nowrap}
+.tier-badge.l1{color:#93c5fd;border-color:rgba(147,197,253,.4);background:rgba(147,197,253,.08)}
+.tier-badge.l2{color:#c4b5fd;border-color:rgba(196,181,253,.4);background:rgba(196,181,253,.08)}
+.tier-badge.l3{color:#fcd34d;border-color:rgba(252,211,77,.4);background:rgba(252,211,77,.08)}
+.share-bar{display:inline-block;width:90px;height:6px;border-radius:999px;background:rgba(255,255,255,.09);overflow:hidden;vertical-align:middle;margin-right:6px}
+.share-bar.wide{display:block;width:130px;margin:0 0 2px}
+.share-bar>span{display:block;height:100%;background:var(--acc);border-radius:999px}
+.share-bar>span.over{background:#fb7185}
+.audit-meta-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-size:12px}
+.audit-meta-grid .meta{font-size:11px}
+.audit-query{margin-top:8px;font-size:12px;line-height:1.5}
+.audit-excerpt{margin:8px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:rgba(0,0,0,.25);font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:160px;overflow:auto}
+.audit-empty{padding:16px;font-size:13px;color:var(--mut)}
+body[data-theme="paper"] .audit-stat{background:rgba(0,0,0,.025)}
+body[data-theme="paper"] .audit-table th{background:rgba(0,0,0,.04)}
+body[data-theme="paper"] .audit-recent-table tbody tr.on{background:rgba(3,105,161,.08)}
+@media(max-width:820px){
+  .audit-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .policy-grid{grid-template-columns:1fr}
+  .audit-meta-grid{grid-template-columns:1fr}
+}

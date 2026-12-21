@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -74,8 +75,8 @@ func ctxFromSettings(s settings.Settings) engine.ContextConfig {
 	if s.ContextWindow > 0 {
 		c.Window = s.ContextWindow
 	}
-	if s.ReplyReserve > 0 {
-		c.ReplyReserve = s.ReplyReserve
+	if s.ReplyFloor > 0 {
+		c.ReplyFloor = s.ReplyFloor
 	}
 	if s.HistoryMinTurns > 0 {
 		c.HistoryMinTurns = s.HistoryMinTurns
@@ -156,6 +157,9 @@ func (r *runtimeSettings) update(root string, patch map[string]any) settings.Set
 	}
 	if v, ok := patch["reply_reserve"].(float64); ok && v > 0 {
 		r.cur.ReplyReserve = int(v)
+	}
+	if v, ok := patch["reply_floor"].(float64); ok && v > 0 {
+		r.cur.ReplyFloor = int(v)
 	}
 	if v, ok := patch["history_min_turns"].(float64); ok && v > 0 {
 		r.cur.HistoryMinTurns = int(v)
@@ -446,7 +450,7 @@ func main() {
 				"effective_mcp_collection": firstNonEmpty(recallCSV(cfg.DataRoot, s, s.CurrentChar), "(none)"),
 				"collection_source":        profileSource(cfg.DataRoot, s.CurrentChar),
 				"mcp_enabled":              s.MCPEnabled, "mcp_timeout": s.MCPTimeout,
-				"context_window": s.ContextWindow, "reply_reserve": s.ReplyReserve, "history_min_turns": s.HistoryMinTurns,
+				"context_window": s.ContextWindow, "reply_reserve": s.ReplyReserve, "reply_floor": s.ReplyFloor, "history_min_turns": s.HistoryMinTurns,
 				"current_char": s.CurrentChar, "user_name": s.UserName,
 				"ntfy_url": s.NtfyURL, "ntfy_topic": s.NtfyTopic,
 				"paikka_url": s.PaikkaURL, "location_stale_min": s.LocationStaleMin, "location_enabled": s.LocationEnabled,
@@ -956,13 +960,7 @@ func main() {
 
 		// Build upstream body from assembled messages (attach fresh images).
 		upMsgs := buildUpMessages(res.Messages, upImages)
-		maxTokens := in.MaxTokens
-		if maxTokens <= 0 {
-			maxTokens = s.ReplyReserve
-		}
-		if maxTokens <= 0 {
-			maxTokens = 4096
-		}
+		maxTokens := effectiveMaxTokens(in.MaxTokens, s, res)
 		upBody := streamUpBody(model, upMsgs, in.Stream, maxTokens)
 		auditID := time.Now().Format("20060102-150405.000")
 
@@ -1491,6 +1489,35 @@ func main() {
 	mux.HandleFunc("/api/audit", func(w http.ResponseWriter, r *http.Request) {
 		ids, _ := st.ListAudits()
 		writeJSON(w, map[string]any{"ids": ids})
+	})
+	// Compact overview rows for the Audit page's per-turn report table.
+	mux.HandleFunc("/api/audit/recent", func(w http.ResponseWriter, r *http.Request) {
+		ids, _ := st.ListAudits()
+		limit := 12
+		if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= 50 {
+			limit = v
+		}
+		if len(ids) > limit {
+			ids = ids[:limit]
+		}
+		rows := make([]map[string]any, 0, len(ids))
+		for _, id := range ids {
+			a, err := st.LoadAudit(id)
+			if err != nil {
+				continue
+			}
+			rows = append(rows, map[string]any{
+				"id": a.ID, "time": a.Time, "model": a.Model, "finish": a.Finish,
+				"window": a.Window, "budget_tokens": a.Budget, "total_tokens": a.TotalTok,
+				"estimate_tokens": a.Estimate, "actual_tokens": a.Actual,
+				"completion_tokens": a.Completion, "reasoning_chars": a.ReasoningChars,
+				"reasoning_tokens": a.ReasoningTokens, "reasoning_reported": a.ReasoningReported,
+				"max_tokens": a.MaxTokens, "overflow": a.Overflow,
+				"dropped": a.Dropped, "memory": a.Memory,
+				"modules": len(a.Modules), "cut_detected": a.Cut,
+			})
+		}
+		writeJSON(w, map[string]any{"rows": rows})
 	})
 	// Distilled-memory audit: what the extractor was asked to do, with what
 	// model/budget, and what the last run returned. Answers "what did the
@@ -2050,10 +2077,7 @@ func main() {
 		}
 		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctxFromSettings(s), Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(s)})
 		upMsgs := buildUpMessages(res.Messages, upImages)
-		mt := s.ReplyReserve
-		if mt <= 0 {
-			mt = 4096
-		}
+		mt := effectiveMaxTokens(0, s, res)
 		upBody := streamUpBody(model, upMsgs, in.Stream, mt)
 		auditID := time.Now().Format("20060102-150405.000")
 
@@ -2355,7 +2379,7 @@ func toAudit(id string, model any, res engine.AssembleResult, upBody, respBody [
 	}
 	rows := make([]store.ModuleRow, 0, len(res.Modules))
 	for _, b := range res.Modules {
-		rows = append(rows, store.ModuleRow{ID: b.ID, Role: b.Role, Order: b.Order, Level: b.Level, Tokens: b.Tokens, Cut: b.Truncated, Note: b.DroppedNote})
+		rows = append(rows, store.ModuleRow{ID: b.ID, Role: b.Role, Order: b.Order, Level: b.Level, Tokens: b.Tokens, Cut: b.Truncated, Evicted: b.Evicted, Note: b.DroppedNote})
 	}
 	actual := 0
 	completion := 0
@@ -2397,6 +2421,7 @@ func toAudit(id string, model any, res engine.AssembleResult, upBody, respBody [
 			_ = json.Unmarshal(b, &san)
 		}
 	}
+	reasoningTokens, reasoningReported := usageReasoningTokens(usage)
 	return store.Audit{
 		ID: id, Time: time.Now().Format(time.RFC3339), Model: mName,
 		Window: res.Window, Overflow: res.Overflow,
@@ -2406,9 +2431,29 @@ func toAudit(id string, model any, res engine.AssembleResult, upBody, respBody [
 		Modules: rows,
 		Dropped: res.Dropped, Raw: raw, ReplyText: reply, Upstream: usage,
 		ReasoningText: capRunes(reasoning, 30000), ReasoningChars: len([]rune(reasoning)),
+		ReasoningTokens: reasoningTokens, ReasoningReported: reasoningReported,
 		Memory:     mem,
 		PromptText: res.PromptText, Sanitize: san,
 	}
+}
+
+// usageReasoningTokens reads the provider-reported thinking-token count when
+// present (OpenAI-style completion_tokens_details.reasoning_tokens, or a flat
+// reasoning_tokens field). reported=false means the channel did not expose it;
+// it does NOT mean zero.
+func usageReasoningTokens(usage map[string]any) (int, bool) {
+	if usage == nil {
+		return 0, false
+	}
+	if d, ok := usage["completion_tokens_details"].(map[string]any); ok {
+		if v, ok := d["reasoning_tokens"].(float64); ok {
+			return int(v), true
+		}
+	}
+	if v, ok := usage["reasoning_tokens"].(float64); ok {
+		return int(v), true
+	}
+	return 0, false
 }
 
 // firstNonEmpty picks the first non-blank string (for UI fallbacks).
@@ -2843,6 +2888,36 @@ func refreshModelCheck(client *http.Client, s settings.Settings) {
 	obs.Warn("model check failed: chat model not offered by upstream", map[string]any{"model": m, "available": ids})
 }
 
+// effectiveMaxTokens decides the per-request output ceiling. It is NOT a
+// budget deducted from input: the input assembler only keeps ReplyFloor free.
+// Here we clamp the configured output ceiling to the room actually left in
+// the model's physical window after this turn's input, so cloud models with a
+// huge window are effectively unconstrained while small local windows never
+// overflow.
+func effectiveMaxTokens(requested int, s settings.Settings, res engine.AssembleResult) int {
+	cap := requested
+	if cap <= 0 {
+		cap = s.ReplyReserve
+	}
+	if cap <= 0 {
+		cap = 8192
+	}
+	win := res.Window
+	if win <= 0 {
+		win = s.ContextWindow
+	}
+	if win > 0 {
+		avail := win - res.TotalTok - 128
+		if avail < 256 {
+			avail = 256
+		}
+		if cap > avail {
+			cap = avail
+		}
+	}
+	return cap
+}
+
 // streamUpBody builds the upstream body, adding stream_options.include_usage
 // for streams so OpenAI-compatible providers return token usage in the final
 // chunk (needed for estimate self-calibration and overflow detection).
@@ -3118,7 +3193,53 @@ func resolveMCP(ctx context.Context, s settings.Settings, root, session string, 
 	}
 	info["chars"] = utf8.RuneCountInString(text)
 	info["excerpt"] = excerpt(text, 160)
-	return []engine.Item{{Text: text}}, info, nil
+	items := parseRAGItems(text)
+	info["hits"] = len(items)
+	return items, info, nil
+}
+
+var ragScoreRe = regexp.MustCompile(`score:\s*([0-9]*\.?[0-9]+)`)
+
+// parseRAGItems splits mneme's human-readable search_memory output
+// ("Found N results:\n\n--- Result 1 (score: 0.66) ---\n...") into one
+// evictable engine.Item per hit. Each item's EvictRank is its rerank score so
+// the engine can drop the weakest hits first while a floor keeps the best ones
+// always online. An unexpected format falls back to the old single item.
+func parseRAGItems(text string) []engine.Item {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	locs := regexp.MustCompile(`(?m)^--- Result \d+ `).FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return []engine.Item{{Text: text}}
+	}
+	items := make([]engine.Item, 0, len(locs))
+	for i, loc := range locs {
+		end := len(text)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		chunk := strings.TrimSpace(text[loc[0]:end])
+		if chunk == "" {
+			continue
+		}
+		score := 0.0
+		header := chunk
+		if nl := strings.IndexByte(chunk, '\n'); nl > 0 {
+			header = chunk[:nl]
+		}
+		if m := ragScoreRe.FindStringSubmatch(header); len(m) == 2 {
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+				score = v
+			}
+		}
+		items = append(items, engine.Item{Text: chunk, EvictRank: score})
+	}
+	if len(items) == 0 {
+		return []engine.Item{{Text: text}}
+	}
+	return items
 }
 
 // writeMemoryError answers a chat turn that was aborted because the memory
@@ -3136,6 +3257,8 @@ func writeMemoryError(w http.ResponseWriter, err error) {
 // listInputs binds the RAG hits to every enabled rag module and the diary to
 // every enabled distilled_log module, so the engine treats them as L2
 // evictable lists. Both work even when the other source is empty.
+const ragFloorHits = 3
+
 func listInputs(modules []engine.Module, rag []engine.Item, root, session string) []engine.ItemList {
 	var out []engine.ItemList
 	for _, b := range modules {
@@ -3145,7 +3268,9 @@ func listInputs(modules []engine.Module, rag []engine.Item, root, session string
 		switch b.Kind {
 		case engine.KindRAG:
 			if len(rag) > 0 {
-				out = append(out, engine.ItemList{BlockID: b.ID, Items: rag, Floor: 0, FloorFromHead: true, Weight: 1})
+				// Keep the best hits always online (memory is core, not
+				// optional): only hits beyond the floor may be evicted.
+				out = append(out, engine.ItemList{BlockID: b.ID, Items: rag, Floor: ragFloorHits, FloorFromHead: true, Weight: 1})
 			}
 		case engine.KindDistilledLog:
 			items := distillItems(root, session)

@@ -24,12 +24,17 @@ type Settings struct {
 	// Retrieval knobs (top-k, threshold, chunk size, budget) live on
 	// rag-mcp-server. TavernLab is a thin client: it injects whatever the
 	// server returns, verbatim, and only owns how long to wait for it.
-	// Context budget (SillyTavern-style): ContextWindow is the total
-	// (input + reply), ReplyReserve is held back for the answer. input =
-	// ContextWindow - ReplyReserve. ReplyReserve is also sent upstream as
-	// max_tokens, so it is the single "reply length" knob.
-	ContextWindow    int    `json:"context_window,omitempty"`    // default 16384
-	ReplyReserve     int    `json:"reply_reserve,omitempty"`     // default 4096
+	// Context budget (input/output separated):
+	//   ContextWindow = the model's real context window (input + output share it).
+	//   ReplyFloor    = tiny guard kept free for generation; input budget =
+	//                   ContextWindow - ReplyFloor (default 1024).
+	//   ReplyReserve  = max output ceiling sent upstream as max_tokens. It is
+	//                   NOT subtracted from the input budget; at request time it
+	//                   is clamped to (ContextWindow - actual input).
+	// Thinking tokens are output-side telemetry only, never input budget.
+	ContextWindow    int    `json:"context_window,omitempty"`    // default 16384 (set to model's real window)
+	ReplyReserve     int    `json:"reply_reserve,omitempty"`     // default 4096; output ceiling, not an input deduction
+	ReplyFloor       int    `json:"reply_floor,omitempty"`       // default 1024; minimum output room kept in the window
 	HistoryMinTurns  int    `json:"history_min_turns,omitempty"` // chat rounds kept above the floor (default 4)
 	CurrentChar      string `json:"current_char,omitempty"`      // source of truth for web + app
 	UserName         string `json:"user_name,omitempty"`         // export attribution / {{user}}
@@ -106,6 +111,7 @@ func Defaults() Settings {
 		MCPTimeout:           180,
 		ContextWindow:        16384,
 		ReplyReserve:         4096,
+		ReplyFloor:           1024,
 		HistoryMinTurns:      4,
 		CurrentChar:          "Leer乐儿",
 		UserName:             "RoyChong",
@@ -178,6 +184,9 @@ func Load(root string) Settings {
 		} else if legacy.ResponseReserve > 0 {
 			s.ReplyReserve = legacy.ResponseReserve
 		}
+	}
+	if f.ReplyFloor > 0 {
+		s.ReplyFloor = f.ReplyFloor
 	}
 	if f.HistoryMinTurns > 0 {
 		s.HistoryMinTurns = f.HistoryMinTurns
