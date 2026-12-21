@@ -317,9 +317,12 @@ func TestResolveMCPTimeoutCancelsRequest(t *testing.T) {
 		MCPCollection: "test_col",
 	}
 	started := time.Now()
-	_, info := resolveMCP(context.Background(), s, t.TempDir(), "test", []engine.Message{{Role: "user", Content: "query"}})
+	_, info, rerr := resolveMCP(context.Background(), s, t.TempDir(), "test", []engine.Message{{Role: "user", Content: "query"}})
 	if elapsed := time.Since(started); elapsed > 1500*time.Millisecond {
 		t.Fatalf("MCP timeout was not honored: %s", elapsed)
+	}
+	if rerr == nil {
+		t.Fatal("a timed-out recall must return an error (no fail-open)")
 	}
 
 	errText, _ := info["error"].(string)
@@ -348,7 +351,10 @@ func TestResolveMCPInjectsResponseVerbatim(t *testing.T) {
 	defer srv.Close()
 
 	s := settings.Settings{MCPEnabled: true, MCPURL: srv.URL, MCPTimeout: 5, MCPCollection: "test_col"}
-	items, info := resolveMCP(context.Background(), s, t.TempDir(), "test", []engine.Message{{Role: "user", Content: "我上周睡眠咋样"}})
+	items, info, rerr := resolveMCP(context.Background(), s, t.TempDir(), "test", []engine.Message{{Role: "user", Content: "我上周睡眠咋样"}})
+	if rerr != nil {
+		t.Fatalf("unexpected recall error: %v", rerr)
+	}
 	if len(items) != 1 {
 		t.Fatalf("want a single verbatim item, got %d", len(items))
 	}
@@ -506,7 +512,10 @@ func TestEmptyRecallMeansNoMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := settings.Settings{MCPEnabled: true, MCPCollection: "global_recall"}
-	items, info := resolveMCP(context.Background(), s, root, "空空", []engine.Message{{Role: "user", Content: "hi"}})
+	items, info, rerr := resolveMCP(context.Background(), s, root, "空空", []engine.Message{{Role: "user", Content: "hi"}})
+	if rerr != nil {
+		t.Fatalf("no-recall character must not error, got %v", rerr)
+	}
 	if items != nil {
 		t.Fatalf("empty recall must return no items, got %+v", items)
 	}

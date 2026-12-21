@@ -811,7 +811,12 @@ func main() {
 		}
 		setWebSearchContent(modules, webSearchContent(session, userTurnCount(turns), webSearchKeepTurns(modules)))
 		modules = renderModules(cfg.DataRoot, session, rt.get().UserName, modules)
-		ragItems, memInfo := resolveMCP(r.Context(), rt.get(), cfg.DataRoot, session, turns)
+		ragItems, memInfo, memErr := resolveMCP(r.Context(), rt.get(), cfg.DataRoot, session, turns)
+		if memErr != nil {
+			// Dry-run preview: keep rendering the prompt, but make the memory
+			// failure visible in the preview's memory block.
+			memInfo["error"] = memErr.Error()
+		}
 		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctx, Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(rt.get())})
 		out := map[string]any{
 			"messages": res.Messages, "modules": res.Modules, "total_tokens": res.TotalTok,
@@ -926,11 +931,21 @@ func main() {
 			model = defaultChatModel(s)
 		}
 		setActiveModel(fmt.Sprint(model))
-		ragItems, memInfo := resolveMCP(r.Context(), s, cfg.DataRoot, session, turns)
+		ragItems, memInfo, memErr := resolveMCP(r.Context(), s, cfg.DataRoot, session, turns)
 		if webInfo != nil {
 			// Folded into the memory info so the audit shows what the
 			// /web_search command did on this turn.
 			memInfo["web_search"] = webInfo
+		}
+		if memErr != nil {
+			// No fail-open: do not call the model on a turn whose memory recall
+			// failed. Report the real error to the caller instead of silently
+			// answering without the character's recalled knowledge.
+			obs.Warn("memory recall failed; turn aborted", map[string]any{
+				"path": "/v1/chat/completions", "session": session, "error": memErr.Error(),
+			})
+			writeMemoryError(w, memErr)
+			return
 		}
 		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctx, Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(s)})
 
@@ -2008,9 +2023,19 @@ func main() {
 		setWebSearchContent(mods, webSearchContent(session, userTurnCount(turns), webSearchKeepTurns(mods)))
 		modules := renderModules(cfg.DataRoot, session, s.UserName, mods)
 		setActiveModel(model)
-		ragItems, memInfo := resolveMCP(r.Context(), s, cfg.DataRoot, session, turns)
+		ragItems, memInfo, memErr := resolveMCP(r.Context(), s, cfg.DataRoot, session, turns)
 		if webInfo != nil {
 			memInfo["web_search"] = webInfo
+		}
+		if memErr != nil {
+			// No fail-open for the app/Ollama shim either: the turn fails
+			// loudly (502 + the real error) so the app's outbox retries it
+			// instead of painting a memory-less reply as a normal answer.
+			obs.Warn("memory recall failed; turn aborted", map[string]any{
+				"path": "/api/chat", "session": session, "error": memErr.Error(),
+			})
+			writeMemoryError(w, memErr)
+			return
 		}
 		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctxFromSettings(s), Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(s)})
 		upMsgs := buildUpMessages(res.Messages, upImages)
@@ -3050,10 +3075,10 @@ func profileSource(root, session string) string {
 // waits. Fail-open: errors are recorded and the chat continues. A character
 // with no recall collections gets NO memory — the empty set means "recall
 // nothing", not "use the server default".
-func resolveMCP(ctx context.Context, s settings.Settings, root, session string, chat []engine.Message) ([]engine.Item, map[string]any) {
+func resolveMCP(ctx context.Context, s settings.Settings, root, session string, chat []engine.Message) ([]engine.Item, map[string]any, error) {
 	info := map[string]any{"enabled": false}
 	if !s.MCPEnabled {
-		return nil, info
+		return nil, info, nil
 	}
 	info["enabled"] = true
 	col := recallCSV(root, s, session)
@@ -3062,23 +3087,38 @@ func resolveMCP(ctx context.Context, s settings.Settings, root, session string, 
 	info["recall"] = col != ""
 	if col == "" {
 		info["chars"] = 0
-		return nil, info
+		return nil, info, nil
 	}
 	query := lastUserText(chat)
 	info["query"] = query
 	if query == "" {
 		info["chars"] = 0
-		return nil, info
+		return nil, info, nil
 	}
 	text, err := searchMCP(ctx, s, root, session, query)
 	if err != nil {
 		info["error"] = err.Error()
 		info["chars"] = 0
-		return nil, info
+		// No fail-open: a recall that was supposed to run and failed aborts the
+		// turn. Answering without memory would look like a normal reply while
+		// silently dropping the character's recalled knowledge.
+		return nil, info, fmt.Errorf("memory recall failed: %w", err)
 	}
 	info["chars"] = utf8.RuneCountInString(text)
 	info["excerpt"] = excerpt(text, 160)
-	return []engine.Item{{Text: text}}, info
+	return []engine.Item{{Text: text}}, info, nil
+}
+
+// writeMemoryError answers a chat turn that was aborted because the memory
+// recall failed. The status is 502 (upstream/memory unavailable) and the body
+// carries the real error so the WebUI/app shows why instead of a silent reply.
+func writeMemoryError(w http.ResponseWriter, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadGateway)
+	writeJSON(w, map[string]any{"error": map[string]any{
+		"message": err.Error(),
+		"type":    "memory_recall_failed",
+	}})
 }
 
 // listInputs binds the RAG hits to every enabled rag module and the diary to
