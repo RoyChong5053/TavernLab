@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata" // embed IANA zones: user_timezone must resolve even where /usr/share/zoneinfo is absent
 	"unicode/utf8"
 
 	"github.com/RoyChong5053/TavernLab/internal/distill"
@@ -185,6 +186,9 @@ func (r *runtimeSettings) update(root string, patch map[string]any) settings.Set
 	}
 	if v, ok := patch["location_enabled"].(bool); ok {
 		r.cur.LocationEnabled = v
+	}
+	if v, ok := patch["user_timezone"].(string); ok && strings.TrimSpace(v) != "" {
+		r.cur.UserTimezone = strings.TrimSpace(v)
 	}
 	if v, ok := patch["distill_enabled"].(bool); ok {
 		r.cur.DistillEnabled = v
@@ -446,6 +450,7 @@ func main() {
 				"current_char": s.CurrentChar, "user_name": s.UserName,
 				"ntfy_url": s.NtfyURL, "ntfy_topic": s.NtfyTopic,
 				"paikka_url": s.PaikkaURL, "location_stale_min": s.LocationStaleMin, "location_enabled": s.LocationEnabled,
+				"user_timezone":   s.UserTimezone,
 				"distill_enabled": s.DistillEnabled, "distill_interval": s.DistillInterval,
 				"distill_max_chars": s.DistillMaxChars, "distill_retain_days": s.DistillRetainDays,
 				"distill_state_max_days":  s.DistillStateMaxDays,
@@ -757,7 +762,7 @@ func main() {
 		if err := json.Unmarshal(b, &ms); err != nil {
 			return normalizeModules(cfg.DefaultModules)
 		}
-		return normalizeModules(seedMissingKinds(ms, cfg.DefaultModules))
+		return normalizeModules(seedMissingKinds(migrateTimeAnchorTemplates(ms), cfg.DefaultModules))
 	}
 	mux.HandleFunc("/api/modules", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -3404,7 +3409,7 @@ func runDistill(ctx context.Context, st *store.Store, client *http.Client, root 
 	if promptTpl == "" {
 		promptTpl = distill.DefaultPrompt
 	}
-	prompt := applyMacros(promptTpl, time.Now(), firstNonEmpty(s.UserName, "user"))
+	prompt := applyMacros(promptTpl, time.Now().In(loadTimeLocation(s.UserTimezone)), firstNonEmpty(s.UserName, "user"))
 	model := firstNonEmpty(s.DistillModel, defaultChatModel(s))
 	userContent := distill.BuildUser(state, recentLogs, movement, timeline)
 	upBody, _ := json.Marshal(map[string]any{

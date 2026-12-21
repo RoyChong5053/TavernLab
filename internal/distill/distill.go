@@ -32,7 +32,8 @@ import (
 )
 
 // DefaultPrompt is the delta extractor. {{user}} / {{isodate}} / {{weekday}} /
-// {{time}} are filled at run time. It deliberately never mentions a size
+// {{time}} / {{timezone}} are filled at run time (in the user's timezone). It
+// deliberately never mentions a size
 // limit: the app enforces retention in code, so the model is not tempted to
 // either delete everything or reproduce the whole record.
 //
@@ -47,7 +48,7 @@ const DefaultPrompt = `You are {{user}}'s fact extractor. The application owns t
 - [Recent Entries]: the tail of the diary already written. Read it for CONTINUITY, not to repeat.
 - [Movement]: {{user}}'s staypoints from GPS, already humanised. EVIDENCE ONLY — never a fact source on its own.
 - [New Messages]: the conversation since your last extraction.
-- LIVE TIMESTAMP: {{isodate}} ({{weekday}}) {{time}} UTC+8.
+- LIVE TIMESTAMP: {{isodate}} ({{weekday}}) {{time}} ({{timezone}}).
 
 ## What to record
 - Facts {{user}} explicitly states or does. Ignore the assistant's words, roleplay, hypotheticals, plans, and weak confirmations.

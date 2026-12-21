@@ -28,16 +28,20 @@ type Settings struct {
 	// (input + reply), ReplyReserve is held back for the answer. input =
 	// ContextWindow - ReplyReserve. ReplyReserve is also sent upstream as
 	// max_tokens, so it is the single "reply length" knob.
-	ContextWindow     int    `json:"context_window,omitempty"`    // default 16384
-	ReplyReserve      int    `json:"reply_reserve,omitempty"`     // default 4096
-	HistoryMinTurns   int    `json:"history_min_turns,omitempty"` // chat rounds kept above the floor (default 4)
-	CurrentChar       string `json:"current_char,omitempty"`      // source of truth for web + app
-	UserName          string `json:"user_name,omitempty"`         // export attribution / {{user}}
-	NtfyURL           string `json:"ntfy_url,omitempty"`          // self-hosted ntfy base, empty = disabled
-	NtfyTopic         string `json:"ntfy_topic,omitempty"`
-	PaikkaURL         string `json:"paikka_url,omitempty"`          // self-hosted paikka base, empty = disabled
-	LocationStaleMin  int    `json:"location_stale_min,omitempty"`  // minutes before location counts as stale (default 30)
-	LocationEnabled   bool   `json:"location_enabled"`              // inject {{location}} into time_anchor (default true)
+	ContextWindow    int    `json:"context_window,omitempty"`    // default 16384
+	ReplyReserve     int    `json:"reply_reserve,omitempty"`     // default 4096
+	HistoryMinTurns  int    `json:"history_min_turns,omitempty"` // chat rounds kept above the floor (default 4)
+	CurrentChar      string `json:"current_char,omitempty"`      // source of truth for web + app
+	UserName         string `json:"user_name,omitempty"`         // export attribution / {{user}}
+	NtfyURL          string `json:"ntfy_url,omitempty"`          // self-hosted ntfy base, empty = disabled
+	NtfyTopic        string `json:"ntfy_topic,omitempty"`
+	PaikkaURL        string `json:"paikka_url,omitempty"`         // self-hosted paikka base, empty = disabled
+	LocationStaleMin int    `json:"location_stale_min,omitempty"` // minutes before location counts as stale (default 30)
+	LocationEnabled  bool   `json:"location_enabled"`             // inject {{location}} into time_anchor (default true)
+	// UserTimezone is the IANA zone the time_anchor (and distillation
+	// timestamp) renders in, so the anchor is correct even when the server
+	// runs in another zone. Default Asia/Kuala_Lumpur.
+	UserTimezone      string `json:"user_timezone,omitempty"`
 	DistillEnabled    bool   `json:"distill_enabled"`               // auto-distill every N user turns
 	DistillInterval   int    `json:"distill_interval,omitempty"`    // user turns between runs (default 8)
 	DistillMaxChars   int    `json:"distill_max_chars,omitempty"`   // fact-sheet character budget (default 4000)
@@ -108,6 +112,7 @@ func Defaults() Settings {
 		PaikkaURL:            "http://192.168.100.38:8081",
 		LocationStaleMin:     30,
 		LocationEnabled:      true,
+		UserTimezone:         "Asia/Kuala_Lumpur",
 		DistillInterval:      8,
 		DistillMaxChars:      4000,
 		DistillRetainDays:    3,
@@ -205,6 +210,9 @@ func Load(root string) Settings {
 	}
 	if s.LocationStaleMin <= 0 {
 		s.LocationStaleMin = 30
+	}
+	if f.UserTimezone != "" {
+		s.UserTimezone = f.UserTimezone
 	}
 	s.DistillEnabled = f.DistillEnabled
 	if f.DistillInterval > 0 {

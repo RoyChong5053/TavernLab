@@ -88,5 +88,6 @@ cat <<'EOF'
       从系统层面根治 Termux:API 报错弹窗, 比脚本 hack 可靠。
 
 注意: 纯手动 = 只在你开着 Termux 时上报。关掉 Termux 就不再更新,
-      服务端 30 分钟后会把 {{location}} 标成「已过期」。
+      服务端 30 分钟后会在 {{location}} 里标出最后定位时间与年龄
+      (last GPS fix ... ; user may have moved since)。
 EOF

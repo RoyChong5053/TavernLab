@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/RoyChong5053/TavernLab/internal/distill"
 	"github.com/RoyChong5053/TavernLab/internal/engine"
+	"github.com/RoyChong5053/TavernLab/internal/obs"
 	"github.com/RoyChong5053/TavernLab/internal/settings"
 	"github.com/RoyChong5053/TavernLab/internal/store"
 )
@@ -260,19 +262,21 @@ func listExpressions(base string) []string {
 
 // renderModules fills code-level placeholders before assembly:
 //   - time placeholders ({{isodate}} {{date}} {{time}} {{weekday}} …) once
-//     per request;
+//     per request, rendered in the user's timezone (settings.user_timezone);
+//   - {{location}} from the phone GPS feed (renderLocationText);
 //   - {{character_card}} from the session's card.json for Kind character.
 //
 // Returns a copy so the caller's editor state is untouched.
 func renderModules(root, session, userName string, modules []engine.Module) []engine.Module {
-	now := time.Now()
+	s := settings.Load(root)
+	now := time.Now().In(loadTimeLocation(s.UserTimezone))
 	out := make([]engine.Module, len(modules))
 	copy(out, modules)
 	desc := ""
 	if session != "" {
 		desc = loadCharCard(charBase(root, session)).Description
 	}
-	locText := loadLocationMacro(root, now)
+	locText := renderLocationText(root, s, locationHTTP, now)
 	for i := range out {
 		rendered := applyMacros(out[i].Template, now, userName)
 		rendered = strings.ReplaceAll(rendered, "{{location}}", locText)
@@ -289,6 +293,9 @@ func renderModules(root, session, userName string, modules []engine.Module) []en
 				out[i].Content = desc
 			}
 		case engine.KindSystem, engine.KindTimeAnchor, engine.KindNote:
+			if out[i].Kind == engine.KindTimeAnchor {
+				rendered = pruneAnchorLines(rendered)
+			}
 			out[i].Content = rendered
 		case engine.KindDistilledState:
 			state := distill.LoadState(root, session, 0)
@@ -345,6 +352,22 @@ func normalizeModules(modules []engine.Module) []engine.Module {
 	return out
 }
 
+// legacyTimeAnchorTemplate is the pre-2026-12-21 default time_anchor
+// template: a block-level [LIVE] claim that contradicted the location's own
+// "已过期" freshness inside the same line, which confused models about which
+// part of the anchor to trust. Stored presets still carrying it are upgraded
+// in memory on every load (see loadModules); custom templates are untouched.
+const legacyTimeAnchorTemplate = "[LIVE] {{isodate}} {{weekday_zh}} {{time}} {{daypart}} · {{location}}"
+
+func migrateTimeAnchorTemplates(modules []engine.Module) []engine.Module {
+	for i := range modules {
+		if modules[i].ID == "time_anchor" && modules[i].Template == legacyTimeAnchorTemplate {
+			modules[i].Template = engine.DefaultTimeAnchorTemplate
+		}
+	}
+	return modules
+}
+
 // inferKind maps a known module id to its kind (for presets written before
 // Kind existed).
 func inferKind(id string) string {
@@ -380,7 +403,7 @@ func applyMacros(s string, now time.Time, userName string) string {
 		"{{daypart}}":    daypart(now.Hour()),
 		"{{datetime}}":   now.Format("2006-01-02 15:04:05"),
 		"{{timestamp}}":  strconv.FormatInt(now.Unix(), 10),
-		"{{timezone}}":   now.Format("MST"),
+		"{{timezone}}":   utcOffsetLabel(now),
 		"{{user}}":       userName,
 	}
 	for k, v := range repl {
@@ -391,6 +414,58 @@ func applyMacros(s string, now time.Time, userName string) string {
 
 func weekdayZh(w time.Weekday) string {
 	return []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[w]
+}
+
+// utcOffsetLabel renders a short UTC offset like "UTC+8" / "UTC-3:30".
+// The old {{timezone}} (now.Format("MST")) printed whatever abbreviation the
+// server zone happened to have — unreliable and often meaningless to the
+// model.
+func utcOffsetLabel(t time.Time) string {
+	_, off := t.Zone()
+	if off == 0 {
+		return "UTC"
+	}
+	sign := "+"
+	if off < 0 {
+		sign = "-"
+		off = -off
+	}
+	h, m := off/3600, (off%3600)/60
+	if m == 0 {
+		return fmt.Sprintf("UTC%s%d", sign, h)
+	}
+	return fmt.Sprintf("UTC%s%d:%02d", sign, h, m)
+}
+
+// loadTimeLocation resolves the user's IANA timezone for anchor rendering.
+// Empty or invalid values fall back to the server's local zone (warned once
+// per call; settings.Load already guarantees a sane default).
+func loadTimeLocation(tz string) *time.Location {
+	if tz == "" {
+		return time.Local
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		obs.Warn("invalid user_timezone, falling back to server local", map[string]any{"timezone": tz, "error": err.Error()})
+		return time.Local
+	}
+	return loc
+}
+
+// pruneAnchorLines drops blank and label-only lines from a rendered
+// time_anchor, e.g. the "Location:" line left dangling when location
+// injection is disabled or no GPS fix exists yet.
+func pruneAnchorLines(s string) string {
+	lines := strings.Split(s, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" || t == "Location:" {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	return strings.Join(kept, "\n")
 }
 
 // daypart buckets the hour for Chinese day-part words.
@@ -411,10 +486,4 @@ func daypart(h int) string {
 	default:
 		return "夜里"
 	}
-}
-
-// loadLocationMacro renders {{location}} via the shared renderer in
-// location.go (bare facts + dwell; behaviour rules live in system block).
-func loadLocationMacro(root string, now time.Time) string {
-	return renderLocationText(root, settings.Load(root), locationHTTP, now)
 }

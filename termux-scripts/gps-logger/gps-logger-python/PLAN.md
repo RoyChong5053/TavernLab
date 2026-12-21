@@ -145,8 +145,8 @@ cd ~/mycode/TavernLab/termux-scripts/gps-logger/gps-logger-python
 gps-logger-python
 ```
 
-**注意**：纯手动 = 只在你开着 Termux 时上报。关掉 Termux 就不再更新，服务端 30 分钟后把
-`{{location}}` 标成「已过期」。这是纯手动的必然代价，不是 bug。
+**注意**：纯手动 = 只在你开着 Termux 时上报。关掉 Termux 就不再更新，服务端 30 分钟后会在
+`{{location}}` 里标出最后定位时间与年龄（`last GPS fix … ; user may have moved since`）。这是纯手动的必然代价，不是 bug。
 
 **建议**：Android 设置 → 应用 → Termux:API → 通知，全关。系统级根治，比脚本 hack 可靠
 ——将来别的脚本再触发也不会弹。

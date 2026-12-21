@@ -44,11 +44,11 @@ func Catalog() []ModuleSpec {
 		},
 		{
 			Kind: KindTimeAnchor, Title: "Time & Location", Role: "system", Editable: true,
-			Description:    "Live anchor rendered by the binary each turn: date, weekday, day-part, timezone and current location. Format is stable.",
+			Description:    "Live anchor rendered by the binary each turn: the exact current time (user timezone) and the user's location from phone GPS. The Location line states its own fix age, so stale data is never ambiguous. Format is stable.",
 			Placeholders:   []string{"{{isodate}}", "{{date}}", "{{time}}", "{{weekday}}", "{{weekday_zh}}", "{{daypart}}", "{{datetime}}", "{{timestamp}}", "{{timezone}}", "{{location}}", "{{user}}"},
 			ImportsContext: true,
 			DefaultLevel:   LevelLocked, DefaultOrder: 5, Singleton: true,
-			DefaultTemplate: "[LIVE] {{isodate}} {{weekday_zh}} {{time}} {{daypart}} · {{location}}",
+			DefaultTemplate: DefaultTimeAnchorTemplate,
 		},
 		{
 			Kind: KindCharacter, Title: "Character Card", Role: "system",

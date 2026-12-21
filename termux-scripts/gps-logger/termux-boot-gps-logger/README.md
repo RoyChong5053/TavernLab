@@ -23,7 +23,7 @@ gps-logger.sh --POST /api/location--> data/locations/*.jsonl --GET /reverse--> �
 
 1. `gps-ctl status` 看 `OK lat=…` 行。
 2. m64 `curl $HOST/api/location` 见 latest；`/api/logs` 见 `location ingest` + `location geocode`。
-3. 聊天看 audit 的 `time_anchor` 带 `[LOC …]`；手机离线超 30min 自动标 `stale`。
+3. 聊天看 audit 的 `time_anchor` 带位置行；手机离线超 30min 自动改为标注最后定位时间+年龄（`last GPS fix …`）。
 
 ## 还没做的 (v1)
 

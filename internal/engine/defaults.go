@@ -1,5 +1,16 @@
 package engine
 
+// DefaultTimeAnchorTemplate is the compiled-in time_anchor template.
+//
+// The format is deliberately self-describing: the Time line is always exact
+// (rendered at assemble time, user timezone, no freshness caveat), while the
+// Location line carries its OWN freshness in the wording ("GPS fix 5 min ago"
+// vs "last GPS fix ... ; user may have moved since"). There is no block-level
+// [LIVE]/stale claim that could contradict the data inside it — the old
+// "[LIVE] ... 已过期" combination made models distrust (or over-trust) the
+// whole line. See location.renderLocationText for the location phrasing.
+const DefaultTimeAnchorTemplate = "<Current_Context>\nTime: {{isodate}} {{weekday}} {{time}} ({{timezone}})\nLocation: {{location}}\n</Current_Context>"
+
 // DefaultModules returns the starter set of compiled-in modules.
 //
 // Order decides position only. Each module carries a Level:
@@ -17,7 +28,7 @@ func DefaultModules() []Module {
 		},
 		{
 			ID: "time_anchor", Kind: KindTimeAnchor, Role: "system", Order: 5, Enabled: true, Level: LevelLocked,
-			Template: "[LIVE] {{isodate}} {{weekday_zh}} {{time}} {{daypart}} · {{location}}",
+			Template: DefaultTimeAnchorTemplate,
 		},
 		{
 			ID: "character", Kind: KindCharacter, Role: "system", Order: 10, Enabled: true, Level: LevelLocked,

@@ -127,7 +127,7 @@ func locationPlace(g LocationGeocode) string {
 	if len(g.Hierarchy) > 0 {
 		return g.Hierarchy[len(g.Hierarchy)-1]
 	}
-	return "未知地点"
+	return "unknown location"
 }
 func gridKey(lat, lon float64) string {
 	return strconv.FormatFloat(math.Round(lat*1e4)/1e4, 'f', 4, 64) + "," +
@@ -197,7 +197,7 @@ func reversePaikka(client *http.Client, base string, lat, lon float64) (Location
 // ensureGeocode returns cached geocode or refreshes it synchronously (short
 // timeout) so /api/logs captures both ingest and reverse lines.
 func ensureGeocode(root string, s settings.Settings, client *http.Client, p LocationPoint) LocationGeocode {
-	if g, ok := loadLocationGeocode(root); ok && gridKey(g.Lat, g.Lon) == gridKey(p.Lat, p.Lon) && locationPlace(g) != "未知地点" {
+	if g, ok := loadLocationGeocode(root); ok && gridKey(g.Lat, g.Lon) == gridKey(p.Lat, p.Lon) && locationPlace(g) != "unknown location" {
 		return g
 	}
 	g, err := reversePaikka(client, s.PaikkaURL, p.Lat, p.Lon)
@@ -219,19 +219,22 @@ func ensureGeocode(root string, s settings.Settings, client *http.Client, p Loca
 	return g
 }
 
+// formatAge renders a compact human age: "just now" / "5 min ago" /
+// "3h ago" / "1d ago". The value already contains "ago"; callers must not
+// append it again.
 func formatAge(d time.Duration) string {
 	m := int(d.Minutes())
 	if m < 1 {
-		return "刚刚"
+		return "just now"
 	}
 	if m < 60 {
-		return fmt.Sprintf("%d分钟前", m)
+		return fmt.Sprintf("%d min ago", m)
 	}
 	h := m / 60
 	if h < 24 {
-		return fmt.Sprintf("%d小时前", h)
+		return fmt.Sprintf("%dh ago", h)
 	}
-	return fmt.Sprintf("%d天前", h/24)
+	return fmt.Sprintf("%dd ago", h/24)
 }
 
 // locationShort renders "PJU 8, Petaling Jaya": place + nearest parent
@@ -288,8 +291,8 @@ func loadRecentPoints(root string, cap int) []LocationPoint {
 	return out
 }
 
-// locationDwell infers 移动中 / 静止停留约N分钟 from recent history.
-// Returns "" when there is not enough history to say anything.
+// locationDwell infers moving / brief stop / stationary ~Nmin from recent
+// history. Returns "" when there is not enough history to say anything.
 func locationDwell(root string, p LocationPoint) string {
 	pts := loadRecentPoints(root, 200)
 	if len(pts) < 2 {
@@ -301,7 +304,7 @@ func locationDwell(root string, p LocationPoint) string {
 		gap = 0
 	}
 	if haversineKm(prev.Lat, prev.Lon, p.Lat, p.Lon) > 0.25 && gap < 40*60 {
-		return "移动中"
+		return "moving"
 	}
 	// Walk back while inside 150m and consecutive gaps stay under 40min.
 	first := p.Tst
@@ -319,21 +322,31 @@ func locationDwell(root string, p LocationPoint) string {
 		d = 0
 	}
 	if d < 3*60 {
-		return "短暂停留"
+		return "brief stop"
 	}
 	if d < 3600 {
-		return fmt.Sprintf("静止停留约%d分钟", int(d/60))
+		return fmt.Sprintf("stationary ~%d min", int(d/60))
 	}
 	h, m := int(d/3600), int(d%3600/60)
 	if m >= 5 {
-		return fmt.Sprintf("静止停留约%d小时%d分", h, m)
+		return fmt.Sprintf("stationary ~%dh%02dm", h, m)
 	}
-	return fmt.Sprintf("静止停留约%d小时", h)
+	return fmt.Sprintf("stationary ~%dh", h)
 }
 
 // renderLocationText builds the {{location}} macro value for time_anchor.
 // Bare facts only (no behaviour instructions — those belong in the system
-// block): "PJU 8, Petaling Jaya · 静止停留约12分钟".
+// block), and the freshness lives IN the wording so it can never contradict
+// a block-level claim like the old "[LIVE] … 已过期":
+//
+//	fresh: "PJU 8, Petaling Jaya — GPS fix 5 min ago, stationary ~12 min"
+//	stale: "PJU 8, Petaling Jaya — last GPS fix 2026-12-20 11:20 local (1d ago); user has likely moved since"
+//
+// An old fix is NOT "expired/invalid": it is still the best available
+// estimate, so the text says exactly that (absolute fix time + age + a
+// "may have moved" caveat) and lets the model weigh it. Dwell ("moving",
+// "stationary ~Nmin") is only meaningful for a fresh fix and is omitted
+// otherwise.
 func renderLocationText(root string, s settings.Settings, client *http.Client, now time.Time) string {
 	if !s.LocationEnabled {
 		return ""
@@ -350,23 +363,28 @@ func renderLocationText(root string, s settings.Settings, client *http.Client, n
 	if age < 0 {
 		age = 0
 	}
-	stale := age > int64(staleMin*60)
 	g, _ := loadLocationGeocode(root)
-	if gridKey(g.Lat, g.Lon) != gridKey(p.Lat, p.Lon) || locationPlace(g) == "未知地点" {
+	if gridKey(g.Lat, g.Lon) != gridKey(p.Lat, p.Lon) || locationPlace(g) == "unknown location" {
 		// Lazy refresh on read path (chat/assemble); ingest path already
 		// refreshed via ensureGeocode, so this is usually a cache hit.
 		g = ensureGeocode(root, s, client, p)
 	}
 	short := locationShort(g)
+	ageStr := formatAge(time.Duration(age) * time.Second) // already contains "ago"
+	if age > int64(staleMin*60) {
+		hint := "user may have moved since"
+		if age > 12*3600 {
+			hint = "user has likely moved since"
+		}
+		fixAt := time.Unix(p.Tst, 0).In(loadTimeLocation(s.UserTimezone)).Format("2006-01-02 15:04")
+		return fmt.Sprintf("%s — last GPS fix %s local (%s); %s", short, fixAt, ageStr, hint)
+	}
 	coarse := ""
 	if p.Acc > 500 {
-		coarse = "，粗精度"
-	}
-	if stale {
-		return fmt.Sprintf("%s · %s更新（已过期）%s", short, formatAge(time.Duration(age)*time.Second), coarse)
+		coarse = " (coarse accuracy)"
 	}
 	if dwell := locationDwell(root, p); dwell != "" {
-		return fmt.Sprintf("%s · %s%s", short, dwell, coarse)
+		return fmt.Sprintf("%s — GPS fix %s%s, %s", short, ageStr, coarse, dwell)
 	}
-	return fmt.Sprintf("%s · %s更新%s", short, formatAge(time.Duration(age)*time.Second), coarse)
+	return fmt.Sprintf("%s — GPS fix %s%s", short, ageStr, coarse)
 }
