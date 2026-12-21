@@ -4,7 +4,8 @@
 // utterance as query and injects the server's response, verbatim, into
 // mcp-source blocks. Retrieval parameters (top-k, threshold, chunk size) live
 // on the server, so there is nothing to parse or re-format here.
-// Fail-open by design: the caller records the error in audit and chats on.
+// Errors are returned verbatim: the caller decides (chat turns abort on a
+// failed recall; there is no silent degradation here).
 package mcp
 
 import (
@@ -137,8 +138,8 @@ func (c *Client) Search(ctx context.Context, query, collection string) (string, 
 // Store calls store_memory. Empty collection = server default (the caller
 // passes the recall collection so distilled lines share the vector space).
 // metadata may be nil. Thin client: the error is returned verbatim and the
-// caller decides (fail-open). Never retries or health-checks here; one-api
-// owns channel failover.
+// caller decides. Never retries or health-checks here; one-api owns channel
+// failover.
 func (c *Client) Store(ctx context.Context, text, collection string, metadata map[string]string) (string, error) {
 	if strings.TrimSpace(text) == "" {
 		return "", fmt.Errorf("empty text")

@@ -3078,9 +3078,10 @@ func profileSource(root, session string) string {
 // resolveMCP searches rag-mcp-server with the latest user utterance and returns
 // the response as one engine item, byte for byte. Retrieval knobs (top-k,
 // threshold, chunk size) belong to the server; TavernLab only owns how long it
-// waits. Fail-open: errors are recorded and the chat continues. A character
-// with no recall collections gets NO memory — the empty set means "recall
-// nothing", not "use the server default".
+// waits. A configured recall that fails returns an error and the caller aborts
+// the turn (no silent fail-open). A character with no recall collections gets
+// NO memory — the empty set means "recall nothing", not "use the server
+// default".
 func resolveMCP(ctx context.Context, s settings.Settings, root, session string, chat []engine.Message) ([]engine.Item, map[string]any, error) {
 	info := map[string]any{"enabled": false}
 	if !s.MCPEnabled {
