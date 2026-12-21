@@ -3239,6 +3239,9 @@ func parseRAGItems(text string) []engine.Item {
 	if len(items) == 0 {
 		return []engine.Item{{Text: text}}
 	}
+	// Best-scored first, so the protected floor (FloorFromHead) always keeps
+	// the strongest hits even if a server returns them in another order.
+	sort.SliceStable(items, func(i, j int) bool { return items[i].EvictRank > items[j].EvictRank })
 	return items
 }
 
