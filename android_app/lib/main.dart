@@ -19,8 +19,10 @@ import 'worker_setter.dart';
 import 'markdown_fix.dart';
 import 'markdown_math.dart';
 import 'markdown_widgets.dart';
+import 'local_store.dart';
 import 'outbox.dart';
 import 'sync_merge.dart';
+import 'sync_progress.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
 // ignore: depend_on_referenced_packages
@@ -31,6 +33,7 @@ import 'package:scroll_to_index/scroll_to_index.dart';
 import 'package:uuid/uuid.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:visibility_detector/visibility_detector.dart';
+import 'package:path_provider/path_provider.dart';
 // import 'package:http/http.dart' as http;
 import 'package:flutter_markdown/flutter_markdown.dart';
 // ignore: depend_on_referenced_packages
@@ -294,6 +297,20 @@ bool suppressChimeOnce = false;
 // Poller state.
 Timer? pollTimer;
 bool pollInFlight = false;
+/// Consecutive failed reachability checks (probe or visible sync). One blip
+/// is not "offline": the header only flips after two failures in a row and
+/// the poller backs off (5 -> 10 -> 20 -> 30s) instead of hammering a flaky
+/// link and spamming errors.
+int _probeFailStreak = 0;
+int _pollDelaySec = 5;
+/// Session -> sequence of the sync currently fetching. A poll tick or SSE
+/// event does not start a duplicate sync while one is already in flight.
+final Map<String, int> _activeSyncSeq = {};
+/// Session -> HTTP client of the in-flight history fetch, so a superseding
+/// sync (manual tap, character switch) cancels the old download.
+final Map<String, http.Client> _activeSyncClients = {};
+/// Visible progress of the running sync, null when idle.
+SyncProgress? syncProgress;
 /// Per-sync flag: did this sync observe a new assistant message? Set inside
 /// syncFromServer before lastSeenAssistantId advances; read at apply time.
 bool _syncSawNewAssistant = false;
@@ -342,6 +359,8 @@ bool notifReady = false;
 const String notifChannelId = "tavernlab_reply";
 
 String headerStatus(int frame) {
+  final sp = syncProgress;
+  if (sp != null && sp.session == currentChar) return sp.label();
   if (offlineMode) return "离线 · 重试中";
   if (!chatAllowed ||
       awaitingReply ||
@@ -485,27 +504,167 @@ Future<List<types.Message>> fetchServerMessages(
   return raw.msgs;
 }
 
+/// Error raised by the streaming history fetch; [message] is user-facing.
+class _SyncNetError implements Exception {
+  _SyncNetError(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// Report progress for a sync. Only the visible character's sync is painted
+/// in the header / progress bar (throttled by the caller).
+void _reportSyncProgress(SyncProgress p) {
+  if (p.session != currentChar) return;
+  syncProgress = p;
+  pokeUI();
+}
+
 /// Raw history fetch: same as [fetchServerMessages] but also reports whether
 /// the server answered incrementally (and fell back to full when the anchor
 /// id was unknown, e.g. after an archive/regenerate that rewrote the tail).
-Future<({List<types.Message> msgs, int total, bool incremental})>
-    _fetchServerRaw({String? session, String? afterId}) async {
+///
+/// The body is streamed so the UI can show a progress bar, the estimated
+/// payload size and the transfer speed. The timeout is an IDLE timeout (20s
+/// without a single byte), not a total-duration cap: a big history on a slow
+/// link keeps going as long as bytes keep arriving — that fixed-timeout cut
+/// is what turned "large data volume" into a permanent sync error loop.
+Future<({List<types.Message> msgs, int total, bool incremental, int bytes})>
+    _fetchServerRaw({String? session, String? afterId, bool reportProgress = false}) async {
   final s = session ?? currentChar;
   final h = host;
   final qp = afterId != null && afterId.isNotEmpty
       ? "session=${Uri.encodeComponent(s)}&limit=0&after_id=${Uri.encodeComponent(afterId)}"
       : "session=${Uri.encodeComponent(s)}&limit=0";
-  // Full downloads grow with chat length; give them room instead of surfacing
-  // a timeout the user then retries into a loop.
-  final j = await apiGet("/api/history?$qp",
-      seconds: afterId != null && afterId.isNotEmpty ? 15 : 30);
-  final list = (j["messages"] as List?) ?? [];
-  final total = (j["total"] as num?)?.toInt() ?? list.length;
-  return (
-    msgs: msgsFromServerList(list, s, h),
-    total: total,
-    incremental: (j["incremental"] as bool?) ?? false,
-  );
+  final uri = Uri.parse("$h/api/history?$qp");
+  final client = http.Client();
+  // Supersede an older in-flight download for the same character.
+  _activeSyncClients.remove(s)?.close();
+  _activeSyncClients[s] = client;
+  try {
+    final req = http.Request("GET", uri);
+    req.headers.addAll({"Accept": "application/json", ...serverHeaders()});
+    http.StreamedResponse resp;
+    try {
+      resp = await client.send(req).timeout(const Duration(seconds: 20));
+    } on TimeoutException {
+      throw _SyncNetError("连接超时");
+    } catch (_) {
+      throw _SyncNetError("网络不可用");
+    }
+    if (resp.statusCode == 401 || resp.statusCode == 403) {
+      try {
+        await resp.stream.drain<void>();
+      } catch (_) {}
+      throw _SyncNetError("登录凭证失效");
+    }
+    if (resp.statusCode >= 400) {
+      try {
+        await resp.stream.drain<void>();
+      } catch (_) {}
+      throw _SyncNetError("HTTP ${resp.statusCode}");
+    }
+    final estBytes = int.tryParse(resp.headers["x-history-bytes"] ?? "");
+    final estTotal = int.tryParse(resp.headers["x-history-total"] ?? "");
+    final meter = TransferMeter();
+    final bytes = BytesBuilder(copy: false);
+    var lastPaint = DateTime.fromMillisecondsSinceEpoch(0);
+    await for (final chunk in resp.stream.timeout(const Duration(seconds: 20))) {
+      bytes.add(chunk);
+      meter.add(chunk.length);
+      final now = DateTime.now();
+      if (reportProgress && now.difference(lastPaint).inMilliseconds >= 150) {
+        lastPaint = now;
+        _reportSyncProgress(SyncProgress(
+          session: s,
+          phase: 'download',
+          total: estTotal,
+          bytes: meter.bytes,
+          totalBytes: estBytes,
+          speedBps: meter.speedBps,
+        ));
+      }
+    }
+    final j = jsonDecode(utf8.decode(bytes.takeBytes())) as Map<String, dynamic>;
+    final list = (j["messages"] as List?) ?? [];
+    final total = (j["total"] as num?)?.toInt() ?? list.length;
+    return (
+      msgs: msgsFromServerList(list, s, h),
+      total: total,
+      incremental: (j["incremental"] as bool?) ?? false,
+      bytes: meter.bytes,
+    );
+  } on TimeoutException {
+    throw _SyncNetError("网络太慢，20 秒没有收到数据");
+  } finally {
+    if (identical(_activeSyncClients[s], client)) {
+      _activeSyncClients.remove(s);
+    }
+    client.close();
+  }
+}
+
+// ---- local history snapshot (atomic, crash-safe) ----
+
+Future<Directory> _histCacheDir() async {
+  final base = await getApplicationSupportDirectory();
+  final d = Directory('${base.path}/tavernlab_history');
+  if (!await d.exists()) await d.create(recursive: true);
+  return d;
+}
+
+String? _roleOfAuthorId(String aid) {
+  if (aid == user.id) return 'user';
+  if (aid == assistant.id) return 'assistant';
+  if (aid == websearch.id) return 'web_search';
+  return null;
+}
+
+/// Persist the synced history of [session] atomically (tmp+rename, .bak kept)
+/// so a force-close or a dead battery can never corrupt it. The next open
+/// shows it instantly and only pulls the delta (after_id).
+Future<void> _saveHistoryCache(String session, List<types.Message> msgs) async {
+  try {
+    final dir = await _histCacheDir();
+    final marker = '/chars/${Uri.encodeComponent(session)}/';
+    final rows = <String, Map<String, dynamic>>{};
+    // msgs is newest-first; server rows are oldest-first.
+    for (final m in msgs.reversed) {
+      if (m is types.TextMessage) {
+        final role = _roleOfAuthorId(m.author.id);
+        if (role == null) continue;
+        rows.putIfAbsent(m.id, () => {'id': m.id, 'role': role})['text'] = m.text;
+      } else if (m is types.ImageMessage) {
+        final role = _roleOfAuthorId(m.author.id);
+        if (role == null) continue;
+        final baseId = serverRowIdForBubble(m.id) ?? m.id;
+        var rel = m.uri;
+        final i = rel.indexOf(marker);
+        if (i >= 0) rel = rel.substring(i + marker.length);
+        final row = rows.putIfAbsent(baseId, () => {'id': baseId, 'role': role});
+        final imgs = (row['images'] as List?) ?? <String>[];
+        imgs.add(rel);
+        row['images'] = imgs;
+      }
+    }
+    await atomicWriteString(
+        File('${dir.path}/$session.json'), jsonEncode(rows.values.toList()));
+  } catch (_) {
+    // Cache is an optimisation; never let it break a sync.
+  }
+}
+
+Future<({List<types.Message> msgs, int total})?> _loadHistoryCache(String session) async {
+  try {
+    final dir = await _histCacheDir();
+    final raw = await readWithBackup(File('${dir.path}/$session.json'), validate: isJson);
+    if (raw == null) return null;
+    final rows = (jsonDecode(raw) as List).whereType<Map<String, dynamic>>().toList();
+    if (rows.isEmpty) return null;
+    return (msgs: msgsFromServerList(rows, session, host), total: rows.length);
+  } catch (_) {
+    return null;
+  }
 }
 
 /// Convert one `/api/history` message array (oldest-first) into UI messages
@@ -1338,6 +1497,25 @@ Future<void> refreshCharHead() async {
   pokeUI();
 }
 
+/// Reachability bookkeeping. One failed request is a blip, not "offline":
+/// the offline flag only flips after two consecutive failures, and the poll
+/// interval backs off (5 -> 10 -> 20 -> 30s) while the link is bad.
+void _noteReachabilityOk() {
+  _probeFailStreak = 0;
+  _pollDelaySec = 5;
+}
+
+void _noteReachabilityFailure() {
+  _probeFailStreak++;
+  if (_probeFailStreak >= 2 && !offlineMode) {
+    offlineMode = true;
+    pokeUI();
+  }
+  _pollDelaySec = _probeFailStreak <= 1
+      ? 5
+      : (_probeFailStreak == 2 ? 10 : (_probeFailStreak == 3 ? 20 : 30));
+}
+
 /// 5s poller tick (only while the app is resumed). Cheap limit=1 probe;
 /// a silent sync happens only when the tail actually changed. The probe and
 /// the follow-up sync are pinned to the character visible at tick start, so a
@@ -1367,8 +1545,11 @@ Future<void> pollTick() async {
   try {
     final j = await apiGet(
         "/api/history?session=${Uri.encodeComponent(target)}&limit=1",
-        seconds: 4);
+        seconds: 8);
     if (currentChar != target) return; // switched mid-probe
+    // The probe got an answer: the server is reachable. Reset the failure
+    // streak BEFORE the follow-up sync, whose own failure is counted below.
+    _noteReachabilityOk();
     final total = (j["total"] ?? -1).toString();
     final list = (j["messages"] as List?) ?? [];
     var fp = "$total:";
@@ -1383,7 +1564,11 @@ Future<void> pollTick() async {
       } else {
         probeFpByChar[target] = fp;
       }
-      await syncFromServer(silent: true, session: target);
+      // Never stack a second sync on top of one already in flight: the
+      // running one (or the next tick) will see the same server truth.
+      if (!_activeSyncSeq.containsKey(target)) {
+        await syncFromServer(silent: true, session: target);
+      }
     } else {
       if (target == currentChar) {
         lastProbeFp = fp;
@@ -1396,15 +1581,24 @@ Future<void> pollTick() async {
       pokeUI();
     }
   } catch (_) {
-    if (!offlineMode) {
-      offlineMode = true;
-      pokeUI();
-    }
+    _noteReachabilityFailure();
   } finally {
     pollInFlight = false;
   }
 }
 
+
+/// Schedule the next poll tick using the adaptive delay ([_pollDelaySec]):
+/// 5s while the link is healthy, backing off to 30s while it is failing.
+void _scheduleNextPoll() {
+  pollTimer?.cancel();
+  if (!appActive) return;
+  pollTimer = Timer(Duration(seconds: _pollDelaySec), () async {
+    if (!appActive) return;
+    await pollTick();
+    _scheduleNextPoll();
+  });
+}
 
 /// AppBar status line with its own 420ms ticker, so the "努力回复中" animation
 /// only rebuilds this tiny Text — never the whole Scaffold/Chat list (a full
@@ -1469,6 +1663,10 @@ Future<void> syncFromServer(
   bool stale() => syncSeqByChar[target] != mySeq;
 
   var visible = target == currentChar;
+  _activeSyncSeq[target] = mySeq;
+  if (visible) {
+    _reportSyncProgress(SyncProgress(session: target, phase: 'connecting'));
+  }
   // Snapshot scroll offset before the rebuild so we can hold it when the user
   // is reading history (prevents passive drift on wholesale replace).
   double? prevPixels;
@@ -1534,12 +1732,27 @@ Future<void> syncFromServer(
     final base = visible
         ? List<types.Message>.from(messages)
         : List<types.Message>.from(msgCache[target] ?? <types.Message>[]);
+    // Local snapshot first: after a force-close or an offline start, paint
+    // the last synced history instantly and let the network pull only the
+    // delta (after_id) anchored on the cached newest row.
+    if (base.isEmpty && (newestServerIdByChar[target] ?? '').isEmpty) {
+      final cached = await _loadHistoryCache(target);
+      if (stale()) return;
+      if (cached != null && cached.msgs.isNotEmpty) {
+        base.addAll(cached.msgs);
+        newestServerIdByChar[target] = newestServerRowId(cached.msgs, target);
+        if (visible && messages.isEmpty) {
+          messages = List<types.Message>.from(cached.msgs);
+          pokeUI();
+        }
+      }
+    }
     final anchor =
         newestServerIdByChar[target] ?? newestServerRowId(base, target);
     List<types.Message> serverMsgs;
     bool didIncremental = false;
     if (anchor != null && anchor.isNotEmpty) {
-      final raw = await _fetchServerRaw(session: target, afterId: anchor);
+      final raw = await _fetchServerRaw(session: target, afterId: anchor, reportProgress: visible);
       if (stale()) return;
       if (raw.incremental) {
         // Delta merge: fresh rows are newer than everything cached.
@@ -1554,11 +1767,13 @@ Future<void> syncFromServer(
         serverMsgs = _mergeSync(base, raw.msgs, target, fullReplace: true);
       }
     } else {
-      final raw = await _fetchServerRaw(session: target);
+      final raw = await _fetchServerRaw(session: target, reportProgress: visible);
       if (stale()) return;
       serverMsgs = _mergeSync(base, raw.msgs, target, fullReplace: true);
     }
     if (stale()) return;
+    // Snapshot atomically for the next open / offline start.
+    unawaited(_saveHistoryCache(target, serverMsgs));
     // Re-evaluate visibility at apply time: the user may have switched
     // characters while the fetch was in flight. Painting this result into the
     // now-visible list of another character was the "B shows A's messages"
@@ -1568,6 +1783,7 @@ Future<void> syncFromServer(
     // still patching the old list stops (other sessions are untouched).
     epochBySession[target] = (epochBySession[target] ?? 0) + 1;
     if (visible) sendEpoch++;
+    if (visible) _noteReachabilityOk();
     offlineMode = false;
     // Newest-first list: find the newest assistant message for chime/mood.
     String? newestAssistantId;
@@ -1679,20 +1895,31 @@ Future<void> syncFromServer(
     }
     if (!silent) HapticFeedback.lightImpact();
   } catch (e) {
+    if (stale()) return;
     if (target != currentChar) {
       // Background syncs never flip the global offline flag or toast: the
       // next foreground poller tick reports reachability for the visible char.
       return;
     }
-    offlineMode = true;
-    pokeUI();
+    // One failed sync is a blip, not necessarily "offline": the streak logic
+    // flips offlineMode only after two consecutive failures and backs the
+    // poller off meanwhile.
+    _noteReachabilityFailure();
     if (!silent) {
-      // Manual Sync only: tell the user why it did nothing.
+      final msg = e is _SyncNetError ? e.message : '$e';
       messengerKey.currentState?.showSnackBar(SnackBar(
-        content: Text("Sync 失败：$e（host=$host）"),
+        content: Text("同步失败：$msg（网络恢复后会自动重试）"),
         showCloseIcon: true,
-        duration: const Duration(seconds: 6),
+        duration: const Duration(seconds: 4),
       ));
+    }
+  } finally {
+    if (_activeSyncSeq[target] == mySeq) {
+      _activeSyncSeq.remove(target);
+      if (syncProgress?.session == target) {
+        syncProgress = null;
+        pokeUI();
+      }
     }
   }
 }
@@ -1714,6 +1941,22 @@ List<types.Message> _mergeSync(List<types.Message> base,
     }
   }
   return merged.messages;
+}
+
+Timer? _sseSyncTimer;
+String? _sseSyncSession;
+
+/// Coalesce SSE events into a single sync 250ms after the burst settles (a
+/// turn publishes several events; each one used to fire its own full sync).
+void _scheduleSseSync(String sess) {
+  if (_sseSyncTimer?.isActive == true) return;
+  _sseSyncSession = sess;
+  _sseSyncTimer = Timer(const Duration(milliseconds: 250), () {
+    final s = _sseSyncSession ?? sess;
+    if (_activeSyncSeq.containsKey(s)) return;
+    if (s == currentChar && !chatAllowed) return;
+    syncFromServer(silent: true, session: s);
+  });
 }
 
 /// Subscribe to server-side live events so the app picks up messages written
@@ -1750,7 +1993,9 @@ void startEvents() {
               // send's own reconcile) picks up server truth once it ends.
               if (liveMsgBySession.containsKey(sess)) return;
               if (sess == currentChar && !chatAllowed) return;
-              syncFromServer(silent: true, session: sess);
+              // Coalesce bursts of events into one sync; never stack a sync
+              // on top of one already in flight for that character.
+              _scheduleSseSync(sess);
             }
           } catch (_) {}
         }
@@ -2152,8 +2397,7 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
   }
 
   void startPolling() {
-    pollTimer?.cancel();
-    pollTimer = Timer.periodic(const Duration(seconds: 5), (_) => pollTick());
+    _scheduleNextPoll();
   }
 
   void stopPolling() {
@@ -2343,7 +2587,12 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
                     ],
               bottom: PreferredSize(
                   preferredSize: const Size.fromHeight(1),
-                  child: (!chatAllowed && model != null)
+                  child: (syncProgress != null)
+                      ? LinearProgressIndicator(
+                          value: syncProgress!.fraction,
+                          minHeight: 2,
+                        )
+                      : (!chatAllowed && model != null)
                       ? const LinearProgressIndicator()
                       : ((Platform.isWindows ||
                                   Platform.isLinux ||

@@ -223,11 +223,19 @@ void main() {
       expect(it.exhausted, isFalse);
     });
 
-    test('an entry past five minutes with attempts is exhausted', () {
+    test('an entry past the give-up window with attempts is exhausted', () {
+      final it = fresh()
+        ..attempts = 2
+        ..createdAt = DateTime.now()
+            .subtract(Duration(seconds: kOutboxGiveUpAfter + 60));
+      expect(it.exhausted, isTrue);
+    });
+
+    test('an entry inside the extended give-up window is still retrying', () {
       final it = fresh()
         ..attempts = 2
         ..createdAt = DateTime.now().subtract(const Duration(minutes: 6));
-      expect(it.exhausted, isTrue);
+      expect(it.exhausted, isFalse);
     });
 
     test('an entry that never tried is not exhausted', () {

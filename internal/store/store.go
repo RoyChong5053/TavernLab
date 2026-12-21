@@ -132,6 +132,17 @@ func (s *Store) chatPath(session string) string {
 	return filepath.Join(s.CharDir(session), "chat.jsonl")
 }
 
+// ChatSize returns the byte size of a character's chat.jsonl (0 when the
+// file does not exist yet). Clients use it as the estimated payload size for
+// a full history download so they can show a progress bar and speed.
+func (s *Store) ChatSize(session string) int64 {
+	fi, err := os.Stat(s.chatPath(session))
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
 // NewID returns a short random id for messages/media (no external deps).
 func NewID() string {
 	b := make([]byte, 8)

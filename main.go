@@ -1639,6 +1639,10 @@ func main() {
 		}
 		limit := atoiDefault(r.URL.Query().Get("limit"), 10)
 		before := atoiDefault(r.URL.Query().Get("before"), 0)
+		// Estimated payload size for the client's progress bar (bytes of the
+		// whole chat.jsonl). Sent before the body so the app can show a
+		// percentage / speed while the history streams in.
+		w.Header().Set("X-History-Bytes", strconv.FormatInt(st.ChatSize(session), 10))
 		if afterID := strings.TrimSpace(r.URL.Query().Get("after_id")); afterID != "" && before == 0 {
 			msgs, total, ok, err := st.TailAfter(session, afterID)
 			if err != nil {
@@ -1654,6 +1658,7 @@ func main() {
 				writeJSON(w, map[string]any{"session": session, "total": total, "messages": msgs, "has_more": false, "incremental": false, "fallback": "after_id not found"})
 				return
 			}
+			w.Header().Set("X-History-Total", strconv.Itoa(total))
 			writeJSON(w, map[string]any{"session": session, "total": total, "messages": msgs, "has_more": false, "incremental": true})
 			return
 		}
@@ -1662,6 +1667,7 @@ func main() {
 			http.Error(w, "history read failed", 500)
 			return
 		}
+		w.Header().Set("X-History-Total", strconv.Itoa(total))
 		writeJSON(w, map[string]any{"session": session, "total": total, "messages": msgs, "has_more": total-before-limit > 0})
 	})
 

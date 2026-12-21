@@ -23,10 +23,15 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'local_store.dart';
+
 /// Backoff ladder in seconds. After the last rung the entry keeps retrying
 /// every 5 minutes until it gives up at [kOutboxGiveUpAfter].
 const List<int> kOutboxBackoff = [2, 5, 15, 30, 60];
-const int kOutboxGiveUpAfter = 300; // seconds -> red bubble + retry button
+// A reply may legitimately take many minutes now (memory recall alone can
+// wait up to 300s, then the model thinks): give a flaky link plenty of time
+// before showing the red failed bubble + retry button.
+const int kOutboxGiveUpAfter = 900; // seconds -> red bubble + retry button
 const int kOutboxMax = 30;
 
 /// Where a pending turn is in its lifecycle.
@@ -180,7 +185,11 @@ SendFailure classifySendError(Object error, {int? status, String? body}) {
       // failures and upstream rejections; surface it instead of a bare code.
       return SendFailure(SendKind.rejected, _cleanBody(body), status: status);
     }
-    return SendFailure(SendKind.server, '服务器错误 $status', status: status);
+    final detail = _cleanBody(body);
+    return SendFailure(
+        SendKind.server,
+        '服务器错误 $status${detail == '请求被服务器拒绝' ? '' : '：$detail'}',
+        status: status);
   }
   final s = error.toString().toLowerCase();
   if (s.contains('socket') ||
@@ -280,12 +289,36 @@ class Outbox {
     return 'data:$mime;base64,${base64.encode(bytes)}';
   }
 
+  Future<File> _queueFile() async {
+    final base = await getApplicationSupportDirectory();
+    return File('${base.path}/$_dirName/outbox.json');
+  }
+
+  static bool _validQueue(String s) {
+    try {
+      return jsonDecode(s) is List;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> load(SharedPreferences prefs) async {
     if (_loaded) return;
     _loaded = true;
     try {
-      final raw = prefs.getString(_prefsKey);
-      if (raw == null || raw.isEmpty) return;
+      // Atomic file first (with its .bak), then the legacy SharedPreferences
+      // value from older builds (migrated to the file on first load).
+      final f = await _queueFile();
+      String? raw = await readWithBackup(f, validate: _validQueue);
+      var migrated = false;
+      if (raw == null) {
+        final legacy = prefs.getString(_prefsKey);
+        if (legacy != null && legacy.isNotEmpty && _validQueue(legacy)) {
+          raw = legacy;
+          migrated = true;
+        }
+      }
+      if (raw == null) return;
       final list = jsonDecode(raw) as List;
       items
         ..clear()
@@ -298,14 +331,20 @@ class Outbox {
       for (final it in items) {
         if (it.state == OutboxState.sending) it.state = OutboxState.queued;
       }
+      if (migrated) await _persist(prefs);
     } catch (_) {
-      items.clear();
+      // Recovery is best-effort; corrupt copies stay on disk for inspection
+      // instead of being deleted. The live queue simply starts empty.
     }
   }
 
+  /// Persist atomically: tmp -> flush -> rename, previous copy kept as .bak.
+  /// A force-close or dead battery during the write can no longer truncate
+  /// the queue to unparseable JSON (which used to wipe every pending turn).
   Future<void> _persist(SharedPreferences prefs) async {
-    await prefs.setString(
-        _prefsKey, jsonEncode(items.map((e) => e.toJson()).toList()));
+    final f = await _queueFile();
+    await atomicWriteString(
+        f, jsonEncode(items.map((e) => e.toJson()).toList()));
   }
 
   /// Persist a staged turn. Returns the entry.
