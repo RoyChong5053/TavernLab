@@ -332,12 +332,11 @@
         <label>API Key <input id="set-apikey" type="password" size="30" placeholder="empty = keep current" autocomplete="new-password"></label>
         <span id="set-key-state" class="meta"></span>
         <div class="row">
-          <label>Context window <input id="set-window" type="number" min="2048" max="2000000" step="1024" value="16384" style="width:96px" title="The model's real context window (input + output share it)"></label>
-          <label>Output ceiling <input id="set-reserve" type="number" min="256" max="65536" value="4096" style="width:80px" title="Upstream max_tokens ceiling. Not subtracted from the input budget; clamped to window − input at request time"></label>
-          <label>Reply floor <input id="set-reply-floor" type="number" min="128" max="8192" step="128" value="1024" style="width:80px" title="Tiny room reserved for generation: input budget = context window − reply floor"></label>
+          <label>Max input tokens <input id="set-window" type="number" min="2048" max="2000000" step="1024" value="16384" style="width:96px" title="Hard ceiling on the assembled input prompt. Output is not counted or reserved."></label>
+          <label>Headroom <input id="set-headroom" type="number" min="0" max="131072" step="512" value="4096" style="width:80px" title="Safety margin below Max input: trimming targets Max input − Headroom. Larger = trims earlier and leaves more slack."></label>
           <label>Min kept turns <input id="set-minrounds" type="number" min="1" max="50" value="4" style="width:56px" title="Minimum conversation turns kept by the sliding window"></label>
         </div>
-        <p class="meta">Input and output are budgeted separately: <b>input budget = context window − reply floor</b> (e.g. 32768 − 1024 = 31744), while <b>max_tokens</b> is chosen per turn from the room actually left after input. Locked modules are placed first; RAG keeps its top hits, then old chat/diary entries are trimmed by tier. Thinking tokens are recorded in the audit but never count as input.</p>
+        <p class="meta">TavernLab only manages the <b>input</b>: no reply reserve, no max_tokens ceiling for chat — the model stops naturally or when the backend's KV window is full. Trimming pressure starts from <b>Max input − Headroom</b> (e.g. 32768 − 4096 = 28672). Graduated policy: over 50% of max input drops L3 elastic blocks; over 70% trims non-floor L2 items (oldest chat / weakest extra RAG hits / old diary); locked modules and protected floors always stay. Thinking is audit-only telemetry and never counts as input.</p>
         <label><input type="checkbox" id="set-sanitize"> Clean symbols (emoji/kaomoji/decorative) from API context — stops local-model overfitting. chat.jsonl and the chat view are untouched; the audit shows what was stripped.</label>
         <label>Reranker (expression) <input id="set-rerank" size="26" value="http://127.0.0.1:11437"></label>
         <label>Main model <select id="set-model" style="max-width:230px"></select> (shared with the App, stored server-side)</label>

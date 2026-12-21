@@ -22,8 +22,8 @@ func TestLockedFits(t *testing.T) {
 	if res.Overflow {
 		t.Fatal("unexpected overflow")
 	}
-	if res.BudgetTok != 16384-1024 {
-		t.Fatalf("want input budget 15360, got %d", res.BudgetTok)
+	if res.BudgetTok != 16384-4096 {
+		t.Fatalf("want soft target 12288, got %d", res.BudgetTok)
 	}
 	if len(res.Messages) < 2 {
 		t.Fatalf("want system+user, got %d", len(res.Messages))
@@ -76,7 +76,7 @@ func TestElasticDroppedFirst(t *testing.T) {
 
 func TestChatFloorProtectsNewest(t *testing.T) {
 	defer SetTextScale(1.0)
-	c := ContextConfig{Window: 8192, ReplyFloor: 4096, HistoryMinTurns: 2} // keep >= 4 msgs
+	c := ContextConfig{MaxInput: 8192, Headroom: 4096, HistoryMinTurns: 2} // keep >= 4 msgs
 	var turns []Message
 	for i := 0; i < 12; i++ {
 		turns = append(turns, Message{Role: "user", Content: strings.Repeat("字", 1000)})
@@ -95,7 +95,7 @@ func TestChatFloorProtectsNewest(t *testing.T) {
 
 func TestRAGLowestScoreEvictedFirst(t *testing.T) {
 	defer SetTextScale(1.0)
-	c := ContextConfig{Window: 2600, ReplyFloor: 0, HistoryMinTurns: 1}
+	c := ContextConfig{MaxInput: 2600, Headroom: 0, HistoryMinTurns: 1}
 	modules := []Module{
 		{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: "sys"},
 		{ID: "rag", Kind: KindRAG, Role: "system", Order: 55, Enabled: true, Level: LevelTrim, Template: "<r>{{rag}}</r>"},
@@ -172,7 +172,7 @@ func TestL2PriorityBeatsRank(t *testing.T) {
 		{BlockID: "lowpri", Items: []Item{{Text: "LOWPRI" + strings.Repeat("字", 600), EvictRank: 0.9}}},
 		{BlockID: "highpri", Items: []Item{{Text: "HIGHPRI" + strings.Repeat("字", 600), EvictRank: 0.1}}},
 	}
-	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{Window: 700, ReplyFloor: 0, HistoryMinTurns: 1}, Lists: lists})
+	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{MaxInput: 1000, Headroom: 0, HistoryMinTurns: 1}, Lists: lists})
 	if strings.Contains(res.PromptText, "LOWPRI") {
 		t.Fatal("lower-priority tier must be evicted first regardless of rank")
 	}
@@ -193,7 +193,7 @@ func TestDistilledLogEvictsOldestDay(t *testing.T) {
 		{Text: "OLD" + strings.Repeat("字", 600), EvictRank: 0},
 		{Text: "NEW" + strings.Repeat("字", 600), EvictRank: 1},
 	}}}
-	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{Window: 700, ReplyFloor: 0, HistoryMinTurns: 1}, Lists: lists})
+	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{MaxInput: 1000, Headroom: 0, HistoryMinTurns: 1}, Lists: lists})
 	if strings.Contains(res.PromptText, "OLD") {
 		t.Fatal("oldest day must be evicted first")
 	}
@@ -233,7 +233,7 @@ func TestRAGFloorKeepsBestHitsOnline(t *testing.T) {
 		{Text: "TOP2" + strings.Repeat("字", 300), EvictRank: 0.7},
 		{Text: "LOW3" + strings.Repeat("字", 300), EvictRank: 0.2},
 	}}}
-	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{Window: 900, ReplyFloor: 0, HistoryMinTurns: 1}, Turns: []Message{{Role: "user", Content: "hi"}}, Lists: lists})
+	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{MaxInput: 900, Headroom: 0, HistoryMinTurns: 1}, Turns: []Message{{Role: "user", Content: "hi"}}, Lists: lists})
 	joined := res.PromptText
 	if !strings.Contains(joined, "TOP1") || !strings.Contains(joined, "TOP2") {
 		t.Fatal("protected top RAG hits must survive the floor")
@@ -256,7 +256,7 @@ func TestEvictedItemRefillsLeftoverHeadroom(t *testing.T) {
 		{BlockID: "low", Items: []Item{{Text: strings.Repeat("字", 250), EvictRank: 0.5}, {Text: strings.Repeat("字", 100), EvictRank: 0.1}}},
 		{BlockID: "high", Items: []Item{{Text: "KEEP" + strings.Repeat("字", 200), EvictRank: 0.9}}},
 	}
-	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{Window: 480, ReplyFloor: 0, HistoryMinTurns: 1}, Lists: lists})
+	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{MaxInput: 480, Headroom: 0, HistoryMinTurns: 1}, Lists: lists})
 	if res.TotalTok > res.BudgetTok {
 		t.Fatalf("total %d exceeds budget %d", res.TotalTok, res.BudgetTok)
 	}

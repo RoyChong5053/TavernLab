@@ -1,13 +1,23 @@
 // Package engine implements the Context Budget Engine.
 //
-// Design (2026-12-21: input/output decoupled):
-//   - context_window is the model's real total window (input + output share it).
-//   - The input budget is context_window - reply_floor, where reply_floor is a
-//     tiny guard (default 1024), NOT the full reply ceiling. Output max_tokens
-//     is decided per request from the remaining room, so a model is never cut
-//     short up-front to reserve space that this turn may not use.
-//   - Thinking/reasoning is output-side telemetry: it is never counted as input
-//     and never evicts input blocks.
+// Design (2026-12-21: input-only management):
+//   - TavernLab manages ONLY the input prompt. There is no reply reserve, no
+//     reply floor, and no max_tokens ceiling sent upstream: the model stops
+//     on its own (or when the backend's physical KV window is full).
+//   - max_input_tokens is the hard input ceiling.
+//   - headroom is a configurable safety margin below that ceiling; trimming
+//     starts from the soft target (max_input_tokens - headroom) so estimator
+//     inaccuracy / small drifts never turn into an over-window request.
+//   - Graduated pressure (initial heuristic; tune freely):
+//   - projected > 50% of max input  -> drop L3 elastic blocks first
+//   - projected > 70% of max input  -> evict non-floor L2 items down to
+//     the 70% cap (or soft target)
+//   - projected > max input         -> evict non-floor L2 toward the soft
+//     target; if protected floors alone
+//     still exceed the hard max, flag
+//     overflow for audit.
+//   - Thinking/reasoning is output-side telemetry: it is never counted as
+//     input and never evicts input blocks.
 //   - Every block carries a Level:
 //   - L1 LevelLocked  : never trimmed. If L1 alone exceeds input_budget the
 //     result is Overflow (a system error), never a silent send.
@@ -77,18 +87,18 @@ type Budget struct {
 	Min int `json:"min,omitempty"`
 }
 
-// ContextConfig is the global budget. Window is the model's total context
-// (input + output). ReplyFloor is the small guard kept free for generation;
-// the input budget the sliding window fills is Window - ReplyFloor.
+// ContextConfig is the input-side budget. MaxInput is the hard input ceiling;
+// Headroom is the configurable safety margin below it (the soft target is
+// MaxInput - Headroom); HistoryMinTurns protects the newest chat turns.
 type ContextConfig struct {
-	Window          int `json:"context_window"`
-	ReplyFloor      int `json:"reply_floor"`
+	MaxInput        int `json:"max_input_tokens"`
+	Headroom        int `json:"headroom"`
 	HistoryMinTurns int `json:"history_min_turns"`
 }
 
-// DefaultConfig: 16k total window, 1k minimum output guard, keep >= 4 rounds.
+// DefaultConfig: 16k max input, 4k headroom, keep >= 4 rounds.
 func DefaultConfig() ContextConfig {
-	return ContextConfig{Window: 16384, ReplyFloor: 1024, HistoryMinTurns: 4}
+	return ContextConfig{MaxInput: 16384, Headroom: 4096, HistoryMinTurns: 4}
 }
 
 // Message is an OpenAI-style chat message. ImageTokens carries the estimated
@@ -137,8 +147,9 @@ type AssembleResult struct {
 	Messages   []Message     `json:"messages"`
 	Modules    []ModuleUsage `json:"modules"`
 	TotalTok   int           `json:"total_tokens"`
-	BudgetTok  int           `json:"budget_tokens"` // input budget
-	Window     int           `json:"window"`
+	BudgetTok  int           `json:"budget_tokens"` // effective trim target (post-headroom / stage cap)
+	Window     int           `json:"window"`        // max_input_tokens (hard ceiling)
+	Headroom   int           `json:"headroom,omitempty"`
 	Overflow   bool          `json:"overflow"`
 	Dropped    []string      `json:"dropped"`
 	PromptText string        `json:"prompt_text"`
@@ -259,11 +270,14 @@ func resolvePriority(m Module) int {
 // Assemble builds the final prompt.
 func Assemble(in Input) AssembleResult {
 	cfg := in.Cfg
-	if cfg.Window <= 0 {
-		cfg.Window = 16384
+	if cfg.MaxInput <= 0 {
+		cfg.MaxInput = 16384
 	}
-	if cfg.ReplyFloor < 0 {
-		cfg.ReplyFloor = 0
+	if cfg.Headroom < 0 {
+		cfg.Headroom = 0
+	}
+	if cfg.Headroom >= cfg.MaxInput {
+		cfg.Headroom = cfg.MaxInput / 4
 	}
 	minTurns := cfg.HistoryMinTurns
 	if minTurns <= 0 {
@@ -271,9 +285,12 @@ func Assemble(in Input) AssembleResult {
 	}
 	minMsgs := minTurns * 2
 
-	inputBudget := cfg.Window - cfg.ReplyFloor
-	if inputBudget < 0 {
-		inputBudget = 0
+	// Input-only budget: the hard ceiling is MaxInput, the working target
+	// leaves Headroom free. Nothing is reserved for output.
+	hardLimit := cfg.MaxInput
+	softTarget := hardLimit - cfg.Headroom
+	if softTarget < 1 {
+		softTarget = 1
 	}
 
 	var dropped []string
@@ -468,11 +485,27 @@ func Assemble(in Input) AssembleResult {
 		l2Total += l2byID[id].sumAll
 	}
 
-	overflow := lockedTotal > inputBudget
-	target := inputBudget - lockedTotal
-	if target < 0 {
-		target = 0
+	// Context pressure stages (tune this block if estimates turn out off).
+	// Percentages are of the hard MaxInput ceiling; the final L2 target is the
+	// tighter of the configured soft target and the triggered stage cap, so
+	// headroom stays a real setting while high pressure trims further.
+	totalProjected := lockedTotal + l2Total + elasticTotal
+	stage50 := hardLimit / 2
+	stage70 := hardLimit * 7 / 10
+	allowElastic := elasticTotal > 0 && totalProjected <= stage50 && totalProjected <= softTarget
+	trimTarget := softTarget
+	if totalProjected > stage70 && stage70 < trimTarget {
+		trimTarget = stage70
 	}
+	l2Target := trimTarget - lockedTotal
+	if allowElastic {
+		l2Target -= elasticTotal
+	}
+	if l2Target < 0 {
+		l2Target = 0
+	}
+	overflow := lockedTotal > hardLimit
+	target := l2Target
 
 	// Evict L2 items until they fit the target. Eviction is lexicographic:
 	// lower EvictPriority first, then (within a tier) lowest weighted rank.
@@ -532,18 +565,13 @@ func Assemble(in Input) AssembleResult {
 			cur += bi.tok[bii]
 		}
 	}
-	l2Kept := cur
 	if cur > target {
 		overflow = true
 	}
 
-	// L3 is all-or-nothing, and only after L1 + L2 are placed.
-	keepElastic := false
-	if elasticTotal > 0 {
-		if room := inputBudget - lockedTotal - l2Kept; elasticTotal <= room {
-			keepElastic = true
-		}
-	}
+	// L3 is all-or-nothing and was already gated by the 50% pressure stage;
+	// when allowed, its tokens were subtracted from the L2 target above.
+	keepElastic := allowElastic
 
 	// Emit messages in block order.
 	var msgs []Message
@@ -649,7 +677,7 @@ func Assemble(in Input) AssembleResult {
 		}
 	}
 
-	if total > inputBudget {
+	if total > hardLimit {
 		overflow = true
 	}
 
@@ -657,8 +685,9 @@ func Assemble(in Input) AssembleResult {
 		Messages:   msgs,
 		Modules:    usage,
 		TotalTok:   total,
-		BudgetTok:  inputBudget,
-		Window:     cfg.Window,
+		BudgetTok:  trimTarget,
+		Window:     hardLimit,
+		Headroom:   cfg.Headroom,
 		Overflow:   overflow,
 		Dropped:    dropped,
 		PromptText: sb.String(),

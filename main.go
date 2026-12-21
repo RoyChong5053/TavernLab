@@ -72,11 +72,11 @@ type runtimeSettings struct {
 // source of truth for web + app so both clients behave identically.
 func ctxFromSettings(s settings.Settings) engine.ContextConfig {
 	c := engine.DefaultConfig()
-	if s.ContextWindow > 0 {
-		c.Window = s.ContextWindow
+	if s.MaxInputTokens > 0 {
+		c.MaxInput = s.MaxInputTokens
 	}
-	if s.ReplyFloor > 0 {
-		c.ReplyFloor = s.ReplyFloor
+	if s.Headroom > 0 {
+		c.Headroom = s.Headroom
 	}
 	if s.HistoryMinTurns > 0 {
 		c.HistoryMinTurns = s.HistoryMinTurns
@@ -149,17 +149,14 @@ func (r *runtimeSettings) update(root string, patch map[string]any) settings.Set
 	if v, ok := patch["mcp_timeout"].(float64); ok && v > 0 {
 		r.cur.MCPTimeout = int(v)
 	}
-	if v, ok := patch["max_tokens"].(float64); ok && v > 0 {
-		r.cur.ReplyReserve = int(v)
+	if v, ok := patch["max_input_tokens"].(float64); ok && v > 0 {
+		r.cur.MaxInputTokens = int(v)
 	}
 	if v, ok := patch["context_window"].(float64); ok && v > 0 {
-		r.cur.ContextWindow = int(v)
+		r.cur.MaxInputTokens = int(v) // legacy alias
 	}
-	if v, ok := patch["reply_reserve"].(float64); ok && v > 0 {
-		r.cur.ReplyReserve = int(v)
-	}
-	if v, ok := patch["reply_floor"].(float64); ok && v > 0 {
-		r.cur.ReplyFloor = int(v)
+	if v, ok := patch["headroom"].(float64); ok && v > 0 {
+		r.cur.Headroom = int(v)
 	}
 	if v, ok := patch["history_min_turns"].(float64); ok && v > 0 {
 		r.cur.HistoryMinTurns = int(v)
@@ -450,7 +447,7 @@ func main() {
 				"effective_mcp_collection": firstNonEmpty(recallCSV(cfg.DataRoot, s, s.CurrentChar), "(none)"),
 				"collection_source":        profileSource(cfg.DataRoot, s.CurrentChar),
 				"mcp_enabled":              s.MCPEnabled, "mcp_timeout": s.MCPTimeout,
-				"context_window": s.ContextWindow, "reply_reserve": s.ReplyReserve, "reply_floor": s.ReplyFloor, "history_min_turns": s.HistoryMinTurns,
+				"max_input_tokens": s.MaxInputTokens, "headroom": s.Headroom, "history_min_turns": s.HistoryMinTurns,
 				"current_char": s.CurrentChar, "user_name": s.UserName,
 				"ntfy_url": s.NtfyURL, "ntfy_topic": s.NtfyTopic,
 				"paikka_url": s.PaikkaURL, "location_stale_min": s.LocationStaleMin, "location_enabled": s.LocationEnabled,
@@ -808,7 +805,7 @@ func main() {
 			modules = loadModules()
 		}
 		ctx := in.Context
-		if ctx.Window <= 0 {
+		if ctx.MaxInput <= 0 {
 			ctx = ctxFromSettings(rt.get())
 		}
 		session := firstNonEmpty(in.Session, rt.get().CurrentChar, "main")
@@ -829,7 +826,7 @@ func main() {
 		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctx, Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(rt.get())})
 		out := map[string]any{
 			"messages": res.Messages, "modules": res.Modules, "total_tokens": res.TotalTok,
-			"budget_tokens": res.BudgetTok, "window": res.Window, "overflow": res.Overflow,
+			"budget_tokens": res.BudgetTok, "window": res.Window, "headroom": res.Headroom, "overflow": res.Overflow,
 			"dropped": res.Dropped, "prompt_text": res.PromptText,
 			"memory": memInfo,
 		}
@@ -869,7 +866,7 @@ func main() {
 			modules = loadModules()
 		}
 		ctx := in.Context
-		if ctx.Window <= 0 {
+		if ctx.MaxInput <= 0 {
 			ctx = ctxFromSettings(s)
 		}
 		session := store.CleanSession(firstNonEmpty(in.Session, s.CurrentChar, "main"))
@@ -960,8 +957,10 @@ func main() {
 
 		// Build upstream body from assembled messages (attach fresh images).
 		upMsgs := buildUpMessages(res.Messages, upImages)
-		maxTokens := effectiveMaxTokens(in.MaxTokens, s, res)
-		upBody := streamUpBody(model, upMsgs, in.Stream, maxTokens)
+		// No max_tokens ceiling for chat: let the model stop naturally (the
+		// backend's KV window is the only physical limit). TavernLab only
+		// manages the input side.
+		upBody := streamUpBody(model, upMsgs, in.Stream, 0)
 		auditID := time.Now().Format("20060102-150405.000")
 
 		// Legacy path (no Text, no Images): user turn arrived inside in.Chat.
@@ -1508,7 +1507,7 @@ func main() {
 			}
 			rows = append(rows, map[string]any{
 				"id": a.ID, "time": a.Time, "model": a.Model, "finish": a.Finish,
-				"window": a.Window, "budget_tokens": a.Budget, "total_tokens": a.TotalTok,
+				"window": a.Window, "headroom": a.Headroom, "budget_tokens": a.Budget, "total_tokens": a.TotalTok,
 				"estimate_tokens": a.Estimate, "actual_tokens": a.Actual,
 				"completion_tokens": a.Completion, "reasoning_chars": a.ReasoningChars,
 				"reasoning_tokens": a.ReasoningTokens, "reasoning_reported": a.ReasoningReported,
@@ -2077,8 +2076,7 @@ func main() {
 		}
 		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctxFromSettings(s), Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(s)})
 		upMsgs := buildUpMessages(res.Messages, upImages)
-		mt := effectiveMaxTokens(0, s, res)
-		upBody := streamUpBody(model, upMsgs, in.Stream, mt)
+		upBody := streamUpBody(model, upMsgs, in.Stream, 0)
 		auditID := time.Now().Format("20060102-150405.000")
 
 		if !in.Stream {
@@ -2424,7 +2422,7 @@ func toAudit(id string, model any, res engine.AssembleResult, upBody, respBody [
 	reasoningTokens, reasoningReported := usageReasoningTokens(usage)
 	return store.Audit{
 		ID: id, Time: time.Now().Format(time.RFC3339), Model: mName,
-		Window: res.Window, Overflow: res.Overflow,
+		Window: res.Window, Headroom: res.Headroom, Overflow: res.Overflow,
 		Budget: res.BudgetTok, TotalTok: res.TotalTok, Estimate: res.TotalTok, Actual: actual,
 		Completion: completion, Finish: finish, StreamError: streamErr, Cut: cut, Transport: transport,
 		MaxTokens: maxTok, ImageCount: imgCount,
@@ -2886,36 +2884,6 @@ func refreshModelCheck(client *http.Client, s settings.Settings) {
 	}
 	modelCheck.set(m, ids, "main model "+m+" is not in the upstream model list")
 	obs.Warn("model check failed: chat model not offered by upstream", map[string]any{"model": m, "available": ids})
-}
-
-// effectiveMaxTokens decides the per-request output ceiling. It is NOT a
-// budget deducted from input: the input assembler only keeps ReplyFloor free.
-// Here we clamp the configured output ceiling to the room actually left in
-// the model's physical window after this turn's input, so cloud models with a
-// huge window are effectively unconstrained while small local windows never
-// overflow.
-func effectiveMaxTokens(requested int, s settings.Settings, res engine.AssembleResult) int {
-	cap := requested
-	if cap <= 0 {
-		cap = s.ReplyReserve
-	}
-	if cap <= 0 {
-		cap = 8192
-	}
-	win := res.Window
-	if win <= 0 {
-		win = s.ContextWindow
-	}
-	if win > 0 {
-		avail := win - res.TotalTok - 128
-		if avail < 256 {
-			avail = 256
-		}
-		if cap > avail {
-			cap = avail
-		}
-	}
-	return cap
 }
 
 // streamUpBody builds the upstream body, adding stream_options.include_usage

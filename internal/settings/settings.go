@@ -24,17 +24,16 @@ type Settings struct {
 	// Retrieval knobs (top-k, threshold, chunk size, budget) live on
 	// rag-mcp-server. TavernLab is a thin client: it injects whatever the
 	// server returns, verbatim, and only owns how long to wait for it.
-	// Context budget (input/output separated):
-	//   ContextWindow = the model's real context window (input + output share it).
-	//   ReplyFloor    = tiny guard kept free for generation; input budget =
-	//                   ContextWindow - ReplyFloor (default 1024).
-	//   ReplyReserve  = max output ceiling sent upstream as max_tokens. It is
-	//                   NOT subtracted from the input budget; at request time it
-	//                   is clamped to (ContextWindow - actual input).
+	// Input-only context management. TavernLab no longer sends a reply
+	// reserve/floor or max_tokens ceiling for chat: the model stops naturally
+	// (or when the backend's physical KV window is full).
+	//   MaxInputTokens = hard ceiling on the assembled input prompt.
+	//   Headroom       = safety margin below MaxInputTokens; the soft trim
+	//                    target is MaxInputTokens - Headroom. Larger headroom
+	//                    trims earlier, smaller trims later.
 	// Thinking tokens are output-side telemetry only, never input budget.
-	ContextWindow    int    `json:"context_window,omitempty"`    // default 16384 (set to model's real window)
-	ReplyReserve     int    `json:"reply_reserve,omitempty"`     // default 4096; output ceiling, not an input deduction
-	ReplyFloor       int    `json:"reply_floor,omitempty"`       // default 1024; minimum output room kept in the window
+	MaxInputTokens   int    `json:"max_input_tokens,omitempty"`  // default 16384
+	Headroom         int    `json:"headroom,omitempty"`          // default 4096
 	HistoryMinTurns  int    `json:"history_min_turns,omitempty"` // chat rounds kept above the floor (default 4)
 	CurrentChar      string `json:"current_char,omitempty"`      // source of truth for web + app
 	UserName         string `json:"user_name,omitempty"`         // export attribution / {{user}}
@@ -109,9 +108,8 @@ func Defaults() Settings {
 		MCPCollection:        "",
 		MCPEnabled:           false,
 		MCPTimeout:           180,
-		ContextWindow:        16384,
-		ReplyReserve:         4096,
-		ReplyFloor:           1024,
+		MaxInputTokens:       16384,
+		Headroom:             4096,
 		HistoryMinTurns:      4,
 		CurrentChar:          "Leer乐儿",
 		UserName:             "RoyChong",
@@ -167,26 +165,20 @@ func Load(root string) Settings {
 	if f.MCPTimeout > 0 {
 		s.MCPTimeout = f.MCPTimeout
 	}
-	if f.ContextWindow > 0 {
-		s.ContextWindow = f.ContextWindow
-	}
-	if f.ReplyReserve > 0 {
-		s.ReplyReserve = f.ReplyReserve
+	if f.MaxInputTokens > 0 {
+		s.MaxInputTokens = f.MaxInputTokens
 	} else {
-		// Migration from the pre-2026-09-26 fields.
+		// Migration from the previous context_window name.
 		var legacy struct {
-			MaxTokens       int `json:"max_tokens"`
-			ResponseReserve int `json:"response_reserve"`
+			ContextWindow int `json:"context_window"`
 		}
 		_ = json.Unmarshal(b, &legacy)
-		if legacy.MaxTokens > 0 {
-			s.ReplyReserve = legacy.MaxTokens
-		} else if legacy.ResponseReserve > 0 {
-			s.ReplyReserve = legacy.ResponseReserve
+		if legacy.ContextWindow > 0 {
+			s.MaxInputTokens = legacy.ContextWindow
 		}
 	}
-	if f.ReplyFloor > 0 {
-		s.ReplyFloor = f.ReplyFloor
+	if f.Headroom > 0 {
+		s.Headroom = f.Headroom
 	}
 	if f.HistoryMinTurns > 0 {
 		s.HistoryMinTurns = f.HistoryMinTurns

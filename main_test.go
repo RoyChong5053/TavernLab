@@ -607,14 +607,13 @@ func TestParseRAGItemsFallback(t *testing.T) {
 	}
 }
 
-func TestEffectiveMaxTokensClampsToWindowNotInputDeduction(t *testing.T) {
-	s := settings.Settings{ContextWindow: 32768, ReplyReserve: 8192, ReplyFloor: 1024}
-	res := engine.AssembleResult{Window: 32768, TotalTok: 16000, BudgetTok: 31744}
-	if got := effectiveMaxTokens(8192, s, res); got != 8192 {
-		t.Fatalf("output ceiling should stay 8192 when room allows: got %d", got)
+func TestContextConfigHasNoOutputReserve(t *testing.T) {
+	s := settings.Settings{MaxInputTokens: 32768, Headroom: 4096}
+	cfg := ctxFromSettings(s)
+	if cfg.MaxInput != 32768 || cfg.Headroom != 4096 {
+		t.Fatalf("ctxFromSettings: %+v", cfg)
 	}
-	res.TotalTok = 32000
-	if got := effectiveMaxTokens(8192, s, res); got != 32768-32000-128 {
-		t.Fatalf("should clamp to remaining window room: got %d", got)
+	if cfg.MaxInput-cfg.Headroom != 32768-4096 {
+		t.Fatalf("soft target must come only from max input minus headroom")
 	}
 }

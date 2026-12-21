@@ -38,8 +38,9 @@ type Audit struct {
 	ID          string         `json:"id"`
 	Time        string         `json:"time"`
 	Model       string         `json:"model"`
-	Window      int            `json:"window,omitempty"`   // configured total context window
-	Overflow    bool           `json:"overflow,omitempty"` // assembled prompt exceeded the input budget
+	Window      int            `json:"window,omitempty"`   // max_input_tokens hard ceiling
+	Headroom    int            `json:"headroom,omitempty"` // configured headroom setting (safety margin)
+	Overflow    bool           `json:"overflow,omitempty"` // assembled prompt exceeded max input
 	Budget      int            `json:"budget_tokens"`
 	TotalTok    int            `json:"total_tokens"`
 	Estimate    int            `json:"estimate_tokens,omitempty"` // heuristic pre-call estimate

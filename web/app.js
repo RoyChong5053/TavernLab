@@ -15,7 +15,7 @@ const store = {
 
 const settings = Object.assign(
   {
-    context_window: 16384, reply_reserve: 4096, reply_floor: 1024, history_min_turns: 4,
+    max_input_tokens: 16384, headroom: 4096, history_min_turns: 4,
     rerank_url: 'http://127.0.0.1:11437', char: 'Leer乐儿', model: '',
     stream: false, visible_turns: 10, user_name: 'RoyChong', avatar_px: 88,
     chat_measure: 800, composer_lines: 9,
@@ -824,9 +824,8 @@ function renderModules() {
 }
 function ctxCfg() {
   return {
-    context_window: settings.context_window,
-    reply_reserve: settings.reply_reserve,
-    reply_floor: settings.reply_floor,
+    max_input_tokens: settings.max_input_tokens,
+    headroom: settings.headroom,
     history_min_turns: settings.history_min_turns,
   };
 }
@@ -1302,10 +1301,10 @@ async function send(regen = false) {
   if (cbox) scrollToBottom(cbox);
   const stream = !!settings.stream;
   const seqAtStart = assistantSseSeq;
-  const maxTokens = Math.min(65536, Math.max(256, +settings.reply_reserve || 4096));
+  // No max_tokens ceiling: the model stops naturally (or at the backend KV limit).
   const body = regen
-    ? { model: settings.model || undefined, session: settings.char, regenerate: true, stream, modules, context: ctxCfg(), max_tokens: maxTokens }
-    : { model: settings.model || undefined, session: settings.char, text, images: imgs, stream, modules, context: ctxCfg(), max_tokens: maxTokens };
+    ? { model: settings.model || undefined, session: settings.char, regenerate: true, stream, modules, context: ctxCfg() }
+    : { model: settings.model || undefined, session: settings.char, text, images: imgs, stream, modules, context: ctxCfg() };
   if (!regen && pendingWebSearch) {
     body.web_search = { mode: pendingWebSearch.mode, query: pendingWebSearch.query };
     pendingWebSearch = null;
@@ -1365,7 +1364,7 @@ async function send(regen = false) {
       pendingAssistant = null;
       setPending(false);
       if (streamError) toast('Upstream stream interrupted, reply may be incomplete: ' + streamError, 'err', 6000);
-      else if (finishReason === 'length') toast('Reply truncated at the generation limit (finish=length) — raise Output ceiling', 'err', 5000);
+      else if (finishReason === 'length') toast('Reply hit the provider/backend generation limit (finish=length)', 'err', 5000);
       else if (finishReason === 'content_filter') toast('Reply cut by content filter (finish=content_filter)', 'err', 5000);
       if (full.trim()) classifyAndBadge(full, box);
       return;
@@ -1379,7 +1378,7 @@ async function send(regen = false) {
     }
     const reply = j.choices?.[0]?.message?.content || '(no content)';
     const finish = j.choices?.[0]?.finish_reason || '';
-    if (finish === 'length') toast('Reply truncated (finish=length) — raise Output ceiling', 'err', 4200);
+    if (finish === 'length') toast('Reply hit the provider/backend generation limit (finish=length)', 'err', 4200);
     else if (finish === 'content_filter') toast('Reply cut by content filter (finish=content_filter)', 'err', 4200);
     // SSE may have already rendered this reply (server publishes before our HTTP
     // response lands); only add the bubble if it isn't already the last one.
@@ -1529,9 +1528,9 @@ function moduleTable(rows, budget) {
       <td>${state}</td>
     </tr>`;
   }).join('');
-  return `<div class="audit-card-head"><div><b>Prompt modules</b><div class="meta">What was actually sent, in order. Token share is relative to the input budget.</div></div></div>
+  return `<div class="audit-card-head"><div><b>Prompt modules</b><div class="meta">What was actually sent, in order. Token share is relative to max input tokens.</div></div></div>
     <div class="audit-table-wrap"><table class="audit-table">
-      <thead><tr><th>#</th><th>Module</th><th>Tier</th><th>Role</th><th class="num">Tokens</th><th>Share of input</th><th>State</th></tr></thead>
+      <thead><tr><th>#</th><th>Module</th><th>Tier</th><th>Role</th><th class="num">Tokens</th><th>Share of max input</th><th>State</th></tr></thead>
       <tbody>${body || '<tr><td colspan="7" class="meta">No modules in this record.</td></tr>'}</tbody>
       <tfoot><tr><td colspan="4"></td><td class="num"><b>${fmtNum(total)}</b></td><td colspan="2" class="meta">sum of sent modules</td></tr></tfoot>
     </table></div>`;
@@ -1615,7 +1614,7 @@ function renderChatAuditText(a) {
   const msgs = Array.isArray(raw.messages) ? raw.messages : [];
   const out = [];
   out.push('── REQUEST ─────────────────────────────');
-  out.push(`model ${raw.model || a.model || '?'} · stream ${raw.stream ? 'yes' : 'no'} · max_tokens ${raw.max_tokens ?? a.max_tokens ?? '?'}`);
+  out.push(`model ${raw.model || a.model || '?'} · stream ${raw.stream ? 'yes' : 'no'} · max_tokens ${raw.max_tokens ?? a.max_tokens ?? 'unset'}`);
   for (const m of msgs) {
     out.push('');
     out.push(`── ${String(m.role || '?').toUpperCase()} ─────────────────────────`);
@@ -1721,25 +1720,25 @@ async function refreshAuditRecent() {
       ? (mem.error ? '⚠ error' : (mem.recall ? `${fmtNum(mem.hits || 0)} hits · ${fmtNum(mem.chars || 0)}c` : 'none'))
       : 'off';
     const used = r.total_tokens || 0;
-    const budget = r.budget_tokens || 0;
-    const pct = pctWidth(used, budget);
-    const over = r.overflow || (budget > 0 && used > budget);
+    const maxInput = r.window || r.budget_tokens || 0;
+    const pct = pctWidth(used, maxInput);
+    const over = r.overflow || (maxInput > 0 && used > maxInput);
     const drop = (r.dropped || []).filter((d) => !/web_search \(unresolved\)/.test(d));
     const fin = r.finish || '?';
     return `<tr data-audit-id="${esc(r.id)}" class="${r.id === selId ? 'on' : ''}">
       <td class="nowrap">${esc(fmtAuditID(r.id).slice(5, 16))}</td>
       <td>${esc(r.model || '?')}</td>
-      <td><div class="share-bar wide"><span class="${over ? 'over' : ''}" style="width:${Math.min(100, pct)}%"></span></div><span class="meta">${fmtNum(used)} / ${fmtNum(budget)}${over ? ' · ⚠ over' : ''}</span></td>
+      <td><div class="share-bar wide"><span class="${over ? 'over' : ''}" style="width:${Math.min(100, pct)}%"></span></div><span class="meta">${fmtNum(used)} / ${fmtNum(maxInput)}${over ? ' · ⚠ over' : ''}</span></td>
       <td class="num">${r.actual_tokens ? fmtNum(r.actual_tokens) : '—'}</td>
       <td class="num">${r.completion_tokens ? fmtNum(r.completion_tokens) : '—'}</td>
-      <td class="num">${(r.reasoning_chars || r.reasoning_tokens) ? fmtNum(r.reasoning_tokens || r.reasoning_chars) + (r.reasoning_tokens ? 't' : 'c') : '—'}</td>
+      <td class="num">${(r.reasoning_tokens || r.reasoning_chars) ? fmtNum(r.reasoning_tokens || r.reasoning_chars) + (r.reasoning_tokens ? 't' : 'c') : '—'}</td>
       <td><span class="audit-flag ${mem.error ? 'warn' : 'ok'}">${esc(memLabel)}</span></td>
       <td class="meta">${esc(drop.join(', ') || '—')}</td>
       <td><span class="audit-flag ${fin === 'stop' ? 'ok' : 'warn'}">${esc(fin)}</span></td>
     </tr>`;
   }).join('');
   el.innerHTML = `<div class="audit-table-wrap"><table class="audit-table audit-recent-table">
-    <thead><tr><th>Time</th><th>Model</th><th>Input / budget</th><th class="num">Actual in</th><th class="num">Out</th><th class="num">Think</th><th>Memory</th><th>Dropped</th><th>Finish</th></tr></thead>
+    <thead><tr><th>Time</th><th>Model</th><th>Estimate / max input</th><th class="num">Actual in</th><th class="num">Out</th><th class="num">Think</th><th>Memory</th><th>Dropped</th><th>Finish</th></tr></thead>
     <tbody>${html}</tbody>
   </table></div>`;
   el.querySelectorAll('tr[data-audit-id]').forEach((tr) => {
@@ -1759,21 +1758,24 @@ function renderAuditOverview(a, modelCount) {
   const comp = a.completion_tokens || up.completion_tokens || 0;
   const used = a.total_tokens || 0;
   const budget = a.budget_tokens || 0;
-  const windowTok = a.window || 0;
-  const headroom = Math.max(0, budget - used);
-  const over = a.overflow || (budget > 0 && used > budget);
+  const maxInput = a.window || 0;
+  const headroomSetting = a.headroom || 0;
+  const softTarget = maxInput > 0 ? Math.max(0, maxInput - headroomSetting) : budget;
+  const freeHard = maxInput > 0 ? Math.max(0, maxInput - used) : Math.max(0, budget - used);
+  const over = a.overflow || (maxInput > 0 && used > maxInput);
   const fin = a.finish_reason || '';
   const finOk = fin === 'stop';
   const thinkChars = a.reasoning_chars || 0;
   const thinkTok = a.reasoning_tokens || 0;
   const thinkReported = a.reasoning_reported || thinkTok > 0 || !!a.reasoning_text;
   const thinkLabel = thinkReported
-    ? `${thinkTok ? fmtNum(thinkTok) + ' tokens' : 'tokens not reported'}${thinkChars ? ' · ' + fmtNum(thinkChars) + ' chars' : ''}`
-    : 'not reported by provider';
+    ? `${thinkTok ? fmtNum(thinkTok) + ' tokens' : 'tokens not exposed'}${thinkChars ? ' · ' + fmtNum(thinkChars) + ' chars' : ''}`
+    : 'not exposed by provider';
   const modules = [...(a.modules || [])].sort((x, y) => (x.order ?? 0) - (y.order ?? 0));
   const segColors = ['#7dd3fc', '#a78bfa', '#34d399', '#fbbf24', '#fb923c', '#f472b6', '#60a5fa'];
+  const barBase = maxInput || budget || used || 1;
   const segHtml = modules.map((m, i) => {
-    const w = pctWidth(m.tokens, budget || used || 1);
+    const w = pctWidth(m.tokens, barBase);
     return `<span class="seg" style="width:${w}%;background:${segColors[i % segColors.length]}" title="${esc(m.id)} · ${fmtNum(m.tokens)} tokens (${w}%)"></span>`;
   }).join('');
   const ragKept = modules.some((m) => m.id === 'rag');
@@ -1790,34 +1792,34 @@ function renderAuditOverview(a, modelCount) {
     </div>
     <div class="audit-ov-badges">
       <span class="audit-flag ${finOk ? 'ok' : 'warn'}">finish ${esc(fin || '?')}</span>
-      <span class="audit-flag ${over ? 'bad' : 'ok'}">${over ? 'over input budget' : 'within input budget'}</span>
+      <span class="audit-flag ${over ? 'bad' : 'ok'}">${over ? 'over max input' : 'within max input'}</span>
     </div>
   </div>
   <div class="audit-stats">
     <div class="audit-stat ${over ? 'bad' : ''}">
-      <div class="stat-k">Input tokens</div>
-      <div class="stat-v">${fmtNum(used)} <span class="stat-of">/ ${fmtNum(budget)}</span></div>
-      <div class="stat-s">estimate ${fmtNum(est)} · upstream actual ${act ? fmtNum(act) : '—'} · ${pctWidth(used, budget)}%</div>
+      <div class="stat-k">Estimate context</div>
+      <div class="stat-v">${fmtNum(used)} <span class="stat-of">/ ${maxInput ? fmtNum(maxInput) : '—'}</span></div>
+      <div class="stat-s">local script-aware estimate, not the provider tokenizer · upstream actual ${act ? fmtNum(act) : '—'} · ${maxInput ? pctWidth(used, maxInput) + '% of max input' : ''}</div>
     </div>
     <div class="audit-stat">
       <div class="stat-k">Headroom</div>
-      <div class="stat-v">${fmtNum(headroom)}</div>
-      <div class="stat-s">unused input budget this turn</div>
+      <div class="stat-v">${fmtNum(headroomSetting)} <span class="stat-of">setting</span></div>
+      <div class="stat-s">soft trim target = max input − headroom${maxInput ? ' = ' + fmtNum(softTarget) : ''} · free now ${fmtNum(freeHard)}</div>
     </div>
     <div class="audit-stat">
       <div class="stat-k">Output</div>
       <div class="stat-v">${comp ? fmtNum(comp) : '—'} <span class="stat-of">tok</span></div>
-      <div class="stat-s">max_tokens ${fmtNum(a.max_tokens || 0)} · ${comp ? 'completion (incl. thinking if provider reports it)' : 'no usage reported'}</div>
+      <div class="stat-s">no max_tokens ceiling · model stops naturally · completion may include thinking when the provider reports it</div>
     </div>
     <div class="audit-stat">
       <div class="stat-k">Thinking</div>
       <div class="stat-v small">${esc(thinkLabel)}</div>
-      <div class="stat-s">output-side only, never counted as input</div>
+      <div class="stat-s">output-side only — never counted in the input estimate${thinkReported ? '' : '; hidden thinking may still exist upstream'}</div>
     </div>
     <div class="audit-stat">
-      <div class="stat-k">Context window</div>
-      <div class="stat-v">${fmtNum(windowTok)} <span class="stat-of">tok</span></div>
-      <div class="stat-s">input budget = window − reply floor (${fmtNum(Math.max(0, windowTok - budget))})</div>
+      <div class="stat-k">Max input tokens</div>
+      <div class="stat-v">${fmtNum(maxInput)} <span class="stat-of">tok</span></div>
+      <div class="stat-s">hard input ceiling · trim target this turn ${fmtNum(budget)}${headroomSetting ? ' (headroom ' + fmtNum(headroomSetting) + ')' : ''}</div>
     </div>
     <div class="audit-stat">
       <div class="stat-k">Memory (mneme)</div>
@@ -1825,16 +1827,16 @@ function renderAuditOverview(a, modelCount) {
       <div class="stat-s">${mem.query ? 'query: “' + esc(String(mem.query).slice(0, 80)) + '”' : 'no query'}</div>
     </div>
   </div>
-  <div class="audit-bar" title="input tokens by module">${segHtml}<span class="seg rest" style="width:${pctWidth(headroom, budget || used || 1)}%"></span></div>
-  <div class="audit-bar-legend"><span class="meta">${used} used · ${headroom} free</span><span class="meta">segments = sent modules</span></div>
+  <div class="audit-bar" title="estimated input tokens by module">${segHtml}<span class="seg rest" style="width:${pctWidth(freeHard, barBase)}%"></span></div>
+  <div class="audit-bar-legend"><span class="meta">${fmtNum(used)} estimated · ${fmtNum(freeHard)} free below max input</span><span class="meta">segments = sent modules</span></div>
   <div class="audit-dropped"><b>Dropped / trimmed:</b> ${droppedHtml}</div>
   <div class="audit-policy">
     <b>How TavernLab manages this context</b>
     <div class="policy-grid">
-      <div><span class="policy-k">Budget</span> Input budget = context window − reply floor. Output <code>max_tokens</code> is clamped afterwards to <code>window − input</code>; the output ceiling is no longer deducted from input.</div>
+      <div><span class="policy-k">Input only</span> TavernLab only controls the input prompt: no reply floor, no output reserve, no <code>max_tokens</code> ceiling. Output is not budgeted; thinking is telemetry only.</div>
+      <div><span class="policy-k">Headroom</span> Soft target = <code>max input − headroom</code>. Headroom is a safety margin for estimator error / drift: larger trims earlier, smaller trims later.</div>
       <div><span class="policy-k">L1 · Locked</span> time_anchor, system, character and distilled_state are always sent; they are never trimmed.</div>
-      <div><span class="policy-k">L2 · Trim</span> RAG recall is itemised per hit — the best hits have a floor and stay online, weakest extra hits are evicted first. Oldest chat turns are then trimmed (newest N turns protected), then old diary entries (newest day protected).</div>
-      <div><span class="policy-k">L3 · Elastic</span> Experimental blocks are dropped entirely before any L2 item. Thinking is audit-only telemetry and never consumes the input budget.</div>
+      <div><span class="policy-k">L3 · Elastic</span> Over 50% of max input, experimental L3 blocks are dropped first (before L2). Over 70%, non-floor L2 items are trimmed toward the 70% cap / soft target: oldest chat turns first (newest N turns protected), then weakest extra RAG hits (top hits floored), then old diary entries (newest day protected).</div>
     </div>
   </div>
   <div class="audit-card-head" style="margin-top:14px"><div><b>Recent turns</b><div class="meta">Context management status per generation — click any row to inspect it above.</div></div></div>
@@ -1873,7 +1875,7 @@ async function loadAudit(id, allowRefresh) {
   }
   const a = await r.json();
   $('#audit-overview').innerHTML = renderAuditOverview(a);
-  $('#audit-modules').innerHTML = moduleTable(a.modules || [], a.budget_tokens || 0);
+  $('#audit-modules').innerHTML = moduleTable(a.modules || [], a.window || a.budget_tokens || 0);
   $('#audit-modules').classList.remove('hidden');
   renderAuditMemory(a);
   renderSanitizePanel(a.sanitize);
@@ -2463,9 +2465,8 @@ async function loadServerSettings() {
     const s = await (await api('/api/settings')).json();
     if (s.upstream) $('#set-upstream').value = s.upstream;
     if (s.rerank_url) $('#set-rerank').value = s.rerank_url;
-    if (s.context_window) settings.context_window = s.context_window;
-    if (s.reply_reserve) settings.reply_reserve = s.reply_reserve;
-    if (s.reply_floor) settings.reply_floor = s.reply_floor;
+    if (s.max_input_tokens) settings.max_input_tokens = s.max_input_tokens;
+    if (s.headroom != null) settings.headroom = s.headroom;
     if (s.history_min_turns) settings.history_min_turns = s.history_min_turns;
     if (s.sanitize_enabled) settings.sanitize_enabled = true;
     store.set('settings', settings);
@@ -2686,9 +2687,8 @@ $('#set-model').onchange = (e) => setChatModel(e.target.value, true);
 
 /* ---------- settings ---------- */
 function fillSettingsForm() {
-  $('#set-window').value = settings.context_window || 16384;
-  $('#set-reserve').value = settings.reply_reserve || 4096;
-  if ($('#set-reply-floor')) $('#set-reply-floor').value = settings.reply_floor || 1024;
+  $('#set-window').value = settings.max_input_tokens || 16384;
+  if ($('#set-headroom')) $('#set-headroom').value = settings.headroom ?? 4096;
   $('#set-uiscale').value = settings.ui_scale || 100;
   $('#set-minrounds').value = settings.history_min_turns || 4;
   $('#set-sanitize').checked = !!settings.sanitize_enabled;
@@ -2708,9 +2708,8 @@ function fillSettingsForm() {
   applyTheme();
 }
 async function saveSettings(silent) {
-  settings.context_window = Math.min(2000000, Math.max(2048, +$('#set-window').value || 16384));
-  settings.reply_reserve = Math.min(65536, Math.max(256, +$('#set-reserve').value || 4096));
-  settings.reply_floor = Math.min(8192, Math.max(128, +($('#set-reply-floor')?.value || 1024)));
+  settings.max_input_tokens = Math.min(2000000, Math.max(2048, +$('#set-window').value || 16384));
+  settings.headroom = Math.min(131072, Math.max(0, +($('#set-headroom')?.value || 0)));
   settings.ui_scale = Math.min(150, Math.max(80, +$('#set-uiscale').value || 100));
   settings.history_min_turns = Math.min(50, Math.max(1, +$('#set-minrounds').value || 4));
   settings.rerank_url = $('#set-rerank').value.trim() || settings.rerank_url;
@@ -2737,9 +2736,8 @@ async function saveSettings(silent) {
   const body = {
     rerank_url: $('#set-rerank').value.trim(),
     user_name: settings.user_name,
-    context_window: settings.context_window,
-    reply_reserve: settings.reply_reserve,
-    reply_floor: settings.reply_floor,
+    max_input_tokens: settings.max_input_tokens,
+    headroom: settings.headroom,
     history_min_turns: settings.history_min_turns,
     chat_model: settings.model || '',
     context_sanitize: { enabled: $('#set-sanitize').checked },
@@ -2995,7 +2993,7 @@ function scheduleSettingsSave() {
   clearTimeout(settingsSaveTimer);
   settingsSaveTimer = setTimeout(() => saveSettings(true).catch((e) => toast('Preference save failed: ' + e.message, 'err')), 600);
 }
-['set-window', 'set-reserve', 'set-uiscale', 'set-minrounds', 'set-rerank', 'set-stream', 'set-visible', 'set-avatar-size', 'set-chat-measure', 'set-composer-lines', 'set-user']
+['set-window', 'set-headroom', 'set-uiscale', 'set-minrounds', 'set-rerank', 'set-stream', 'set-visible', 'set-avatar-size', 'set-chat-measure', 'set-composer-lines', 'set-user']
   .forEach((id) => { const el = document.getElementById(id); if (el) el.addEventListener('change', scheduleSettingsSave); });
 // upstream/key are saved only via the explicit button (dirty-tracked).
 let upstreamDirty = false, apiKeyDirty = false;
