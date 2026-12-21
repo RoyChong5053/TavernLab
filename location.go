@@ -340,7 +340,7 @@ func locationDwell(root string, p LocationPoint) string {
 // a block-level claim like the old "[LIVE] … 已过期":
 //
 //	fresh: "PJU 8, Petaling Jaya — GPS fix 5 min ago, stationary ~12 min"
-//	stale: "PJU 8, Petaling Jaya — last GPS fix 2026-12-20 11:20 local (1d ago); user has likely moved since"
+//	stale: "PJU 8, Petaling Jaya — last GPS fix 2026-12-20 7:29 AM local (1d ago); user has likely moved since"
 //
 // An old fix is NOT "expired/invalid": it is still the best available
 // estimate, so the text says exactly that (absolute fix time + age + a
@@ -376,7 +376,7 @@ func renderLocationText(root string, s settings.Settings, client *http.Client, n
 		if age > 12*3600 {
 			hint = "user has likely moved since"
 		}
-		fixAt := time.Unix(p.Tst, 0).In(loadTimeLocation(s.UserTimezone)).Format("2006-01-02 15:04")
+		fixAt := time.Unix(p.Tst, 0).In(loadTimeLocation(s.UserTimezone)).Format("2006-01-02 3:04 PM")
 		return fmt.Sprintf("%s — last GPS fix %s local (%s); %s", short, fixAt, ageStr, hint)
 	}
 	coarse := ""

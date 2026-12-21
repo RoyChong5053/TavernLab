@@ -9,7 +9,7 @@ package engine
 // [LIVE]/stale claim that could contradict the data inside it — the old
 // "[LIVE] ... 已过期" combination made models distrust (or over-trust) the
 // whole line. See location.renderLocationText for the location phrasing.
-const DefaultTimeAnchorTemplate = "<Current_Context>\nTime: {{isodate}} {{weekday}} {{time}} ({{timezone}})\nLocation: {{location}}\n</Current_Context>"
+const DefaultTimeAnchorTemplate = "<Current_Context>\nTime: {{isodate}} {{weekday}} {{time12}} ({{timezone}})\nLocation: {{location}}\n</Current_Context>"
 
 // DefaultModules returns the starter set of compiled-in modules.
 //

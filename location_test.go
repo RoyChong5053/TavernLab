@@ -87,7 +87,7 @@ func TestRenderLocationText(t *testing.T) {
 	fix := now.Add(-40 * time.Minute)
 	writeFix(t, root, LocationPoint{Lat: 3.1578, Lon: 101.6017, Acc: 30, Tst: fix.Unix()})
 	got = renderLocationText(root, s, client, now)
-	fixAt := fix.In(loadTimeLocation(s.UserTimezone)).Format("2006-01-02 15:04")
+	fixAt := fix.In(loadTimeLocation(s.UserTimezone)).Format("2006-01-02 3:04 PM")
 	want = "PJU 8, Petaling Jaya — last GPS fix " + fixAt + " local (40 min ago); user may have moved since"
 	if got != want {
 		t.Fatalf("stale:\n got %q\nwant %q", got, want)
@@ -139,6 +139,9 @@ func TestRenderModulesTimeAnchorFormat(t *testing.T) {
 	if !strings.Contains(anchor, "(UTC+8)") {
 		t.Fatalf("anchor must carry the UTC offset: %q", anchor)
 	}
+	if !strings.Contains(anchor, "AM") && !strings.Contains(anchor, "PM") {
+		t.Fatalf("time must be 12h with AM/PM: %q", anchor)
+	}
 	if _, err := time.LoadLocation("Asia/Kuala_Lumpur"); err != nil {
 		t.Fatalf("tzdata not resolvable: %v", err)
 	}
@@ -146,20 +149,25 @@ func TestRenderModulesTimeAnchorFormat(t *testing.T) {
 
 func TestMigrateTimeAnchorTemplates(t *testing.T) {
 	mods := []engine.Module{
-		{ID: "time_anchor", Template: legacyTimeAnchorTemplate},
-		{ID: "note", Template: legacyTimeAnchorTemplate}, // wrong id: untouched
-		{ID: "time_anchor", Template: "custom {{time}}"}, // custom: untouched
+		{ID: "time_anchor", Template: legacyTimeAnchorTemplates[0]},
+		{ID: "time_anchor", Template: legacyTimeAnchorTemplates[1]},
+		{ID: "note", Template: legacyTimeAnchorTemplates[0]},            // wrong id: untouched
+		{ID: "time_anchor", Template: "custom {{time}}"},                // custom: untouched
+		{ID: "time_anchor", Template: engine.DefaultTimeAnchorTemplate}, // already current
 	}
-	// Entries 0 and 2 share the id; entry 1 carries the legacy template but
-	// the wrong id, so it must stay untouched.
 	out := migrateTimeAnchorTemplates(mods)
-	if out[0].Template != engine.DefaultTimeAnchorTemplate {
-		t.Fatalf("legacy default not migrated: %q", out[0].Template)
+	for _, i := range []int{0, 1} {
+		if out[i].Template != engine.DefaultTimeAnchorTemplate {
+			t.Fatalf("legacy default #%d not migrated: %q", i, out[i].Template)
+		}
 	}
-	if out[1].Template != legacyTimeAnchorTemplate {
-		t.Fatalf("non-time_anchor module was touched: %q", out[1].Template)
+	if out[2].Template != legacyTimeAnchorTemplates[0] {
+		t.Fatalf("non-time_anchor module was touched: %q", out[2].Template)
 	}
-	if out[2].Template != "custom {{time}}" {
-		t.Fatalf("custom template was touched: %q", out[2].Template)
+	if out[3].Template != "custom {{time}}" {
+		t.Fatalf("custom template was touched: %q", out[3].Template)
+	}
+	if out[4].Template != engine.DefaultTimeAnchorTemplate {
+		t.Fatalf("current template was altered: %q", out[4].Template)
 	}
 }

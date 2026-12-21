@@ -352,17 +352,27 @@ func normalizeModules(modules []engine.Module) []engine.Module {
 	return out
 }
 
-// legacyTimeAnchorTemplate is the pre-2026-12-21 default time_anchor
-// template: a block-level [LIVE] claim that contradicted the location's own
-// "已过期" freshness inside the same line, which confused models about which
-// part of the anchor to trust. Stored presets still carrying it are upgraded
-// in memory on every load (see loadModules); custom templates are untouched.
-const legacyTimeAnchorTemplate = "[LIVE] {{isodate}} {{weekday_zh}} {{time}} {{daypart}} · {{location}}"
+// legacyTimeAnchorTemplates are superseded default time_anchor templates.
+// Stored presets still carrying any of them are upgraded in memory on every
+// load (see loadModules); custom templates are never touched.
+var legacyTimeAnchorTemplates = []string{
+	// pre-2026-12-21: block-level [LIVE] claim contradicting the location's
+	// own "已过期" freshness inside the same line.
+	"[LIVE] {{isodate}} {{weekday_zh}} {{time}} {{daypart}} · {{location}}",
+	// 2026-12-21 v2: first self-describing format, 24h clock.
+	"<Current_Context>\nTime: {{isodate}} {{weekday}} {{time}} ({{timezone}})\nLocation: {{location}}\n</Current_Context>",
+}
 
 func migrateTimeAnchorTemplates(modules []engine.Module) []engine.Module {
 	for i := range modules {
-		if modules[i].ID == "time_anchor" && modules[i].Template == legacyTimeAnchorTemplate {
-			modules[i].Template = engine.DefaultTimeAnchorTemplate
+		if modules[i].ID != "time_anchor" {
+			continue
+		}
+		for _, legacy := range legacyTimeAnchorTemplates {
+			if modules[i].Template == legacy {
+				modules[i].Template = engine.DefaultTimeAnchorTemplate
+				break
+			}
 		}
 	}
 	return modules
@@ -398,6 +408,7 @@ func applyMacros(s string, now time.Time, userName string) string {
 		"{{isodate}}":    now.Format("2006-01-02"),
 		"{{date}}":       now.Format("2006-01-02"),
 		"{{time}}":       now.Format("15:04"),
+		"{{time12}}":     now.Format("3:04 PM"),
 		"{{weekday}}":    now.Weekday().String(),
 		"{{weekday_zh}}": weekdayZh(now.Weekday()),
 		"{{daypart}}":    daypart(now.Hour()),
