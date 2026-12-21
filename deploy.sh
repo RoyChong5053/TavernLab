@@ -32,8 +32,10 @@ sleep 2
 systemctl is-active tavernlab || exit 1
 EOF
 
-echo ">> 3. health check on :${PORT}"
-code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/settings")"
+echo ">> 3. health check on ${HOST}:${PORT}"
+# Curl on the target box itself: 127.0.0.1 there, not here (the dev machine
+# has no local listener, so a local curl always exit-7'd).
+code="$(ssh -o BatchMode=yes "${HOST}" "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/api/settings")"
 echo "   /api/settings -> HTTP ${code}"
 [ "${code}" != "000" ] || { echo "deploy FAILED: no response"; exit 1; }
 
