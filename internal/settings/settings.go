@@ -14,13 +14,23 @@ import (
 
 // Settings is the runtime-tunable config. Empty APIKey on PUT means "keep".
 type Settings struct {
-	Upstream      string `json:"upstream,omitempty"`
-	APIKey        string `json:"api_key,omitempty"`
-	RerankURL     string `json:"rerank_url,omitempty"`
-	MCPURL        string `json:"mcp_url,omitempty"`
-	MCPCollection string `json:"mcp_collection,omitempty"`
-	MCPEnabled    bool   `json:"mcp_enabled"`
-	MCPTimeout    int    `json:"mcp_timeout,omitempty"` // wait budget for search/store; 0 = no wait
+	Upstream  string `json:"upstream,omitempty"`
+	APIKey    string `json:"api_key,omitempty"`
+	RerankURL string `json:"rerank_url,omitempty"`
+	// Recall enhancement modules (opt-in; both default off):
+	//   RAGRerankEnabled: rerank the current user message against per-collection
+	//     probe sentences and recall only the winning collection (fallback: all).
+	//   RAGQueryRewriteEnabled: ask the distillation/auto-agent model to rewrite
+	//     the latest user message into a standalone retrieval query.
+	RAGRerankEnabled       bool              `json:"rag_rerank_enabled"`
+	RAGRerankURL           string            `json:"rag_rerank_url,omitempty"` // empty = use RerankURL
+	RAGRerankMargin        float64           `json:"rag_rerank_margin,omitempty"`
+	RAGQueryRewriteEnabled bool              `json:"rag_query_rewrite_enabled"`
+	RAGRouteProbes         map[string]string `json:"rag_route_probes,omitempty"`
+	MCPURL                 string            `json:"mcp_url,omitempty"`
+	MCPCollection          string            `json:"mcp_collection,omitempty"`
+	MCPEnabled             bool              `json:"mcp_enabled"`
+	MCPTimeout             int               `json:"mcp_timeout,omitempty"` // wait budget for search/store; 0 = no wait
 	// Retrieval knobs (top-k, threshold, chunk size, budget) live on
 	// rag-mcp-server. TavernLab is a thin client: it injects whatever the
 	// server returns, verbatim, and only owns how long to wait for it.
@@ -104,6 +114,7 @@ func Defaults() Settings {
 	return Settings{
 		Upstream:             "http://192.168.10.2:3000",
 		RerankURL:            "http://127.0.0.1:11437",
+		RAGRerankMargin:      0.15,
 		MCPURL:               "http://192.168.10.2:8199",
 		MCPCollection:        "",
 		MCPEnabled:           false,
@@ -154,6 +165,17 @@ func Load(root string) Settings {
 	}
 	if f.RerankURL != "" {
 		s.RerankURL = f.RerankURL
+	}
+	s.RAGRerankEnabled = f.RAGRerankEnabled
+	if f.RAGRerankURL != "" {
+		s.RAGRerankURL = f.RAGRerankURL
+	}
+	if f.RAGRerankMargin > 0 {
+		s.RAGRerankMargin = f.RAGRerankMargin
+	}
+	s.RAGQueryRewriteEnabled = f.RAGQueryRewriteEnabled
+	if len(f.RAGRouteProbes) > 0 {
+		s.RAGRouteProbes = f.RAGRouteProbes
 	}
 	if f.MCPURL != "" {
 		s.MCPURL = f.MCPURL

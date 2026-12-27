@@ -132,6 +132,34 @@ func (r *runtimeSettings) update(root string, patch map[string]any) settings.Set
 	if v, ok := patch["rerank_url"].(string); ok && v != "" {
 		r.cur.RerankURL = v
 	}
+	if v, ok := patch["rag_rerank_enabled"].(bool); ok {
+		r.cur.RAGRerankEnabled = v
+	}
+	if v, ok := patch["rag_rerank_url"]; ok {
+		if s, ok := v.(string); ok {
+			r.cur.RAGRerankURL = strings.TrimSpace(s)
+		}
+	}
+	if v, ok := patch["rag_rerank_margin"].(float64); ok && v >= 0 {
+		r.cur.RAGRerankMargin = v
+	}
+	if v, ok := patch["rag_query_rewrite_enabled"].(bool); ok {
+		r.cur.RAGQueryRewriteEnabled = v
+	}
+	if v, ok := patch["rag_route_probes"]; ok {
+		if raw, err := json.Marshal(v); err == nil {
+			var m map[string]string
+			if json.Unmarshal(raw, &m) == nil {
+				clean := map[string]string{}
+				for k, s := range m {
+					if k = strings.TrimSpace(k); k != "" {
+						clean[k] = strings.TrimSpace(s)
+					}
+				}
+				r.cur.RAGRouteProbes = clean
+			}
+		}
+	}
 	if v, ok := patch["mcp_url"].(string); ok && v != "" {
 		r.cur.MCPURL = v
 	}
@@ -443,7 +471,15 @@ func main() {
 			writeJSON(w, map[string]any{
 				"upstream": s.Upstream, "api_key_set": s.APIKey != "",
 				"api_key_hint": settings.Mask(s.APIKey), "rerank_url": s.RerankURL,
-				"mcp_url": s.MCPURL, "mcp_collection": s.MCPCollection,
+				"rag_rerank_enabled":        s.RAGRerankEnabled,
+				"rag_rerank_url":            s.RAGRerankURL,
+				"rag_rerank_url_effective":  ragRerankURL(s),
+				"rag_rerank_margin":         effectiveRAGRerankMargin(s),
+				"rag_query_rewrite_enabled": s.RAGQueryRewriteEnabled,
+				"rag_query_model":           ragQueryModel(s),
+				"rag_route_probes":          s.RAGRouteProbes,
+				"rag_route_probes_default":  defaultRouteProbes,
+				"mcp_url":                   s.MCPURL, "mcp_collection": s.MCPCollection,
 				"effective_mcp_collection": firstNonEmpty(recallCSV(cfg.DataRoot, s, s.CurrentChar), "(none)"),
 				"collection_source":        profileSource(cfg.DataRoot, s.CurrentChar),
 				"mcp_enabled":              s.MCPEnabled, "mcp_timeout": s.MCPTimeout,
@@ -714,6 +750,39 @@ func main() {
 		}
 		obs.Info("distill rebuild", map[string]any{"session": session, "sheets": len(timed), "audits": auditCount, "days": distill.DayCount(final), "chars": len(final), "after": rstats.After, "evicted": rstats.Evicted})
 		writeJSON(w, map[string]any{"ok": true, "sheets": len(timed), "audits": auditCount, "days": distill.DayCount(final), "sections": rstats.After, "evicted": rstats.Evicted, "sheet": final})
+	})
+
+	// Memory routing probe: POST {"query":"...","session":"..."} -> reranker
+	// scores for each of the character's recall collections. Used by the
+	// Memory page "Test route" box to tune probe sentences without sending a
+	// chat turn. Always runs even if the routing switch is off.
+	mux.HandleFunc("/api/memory/route", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		var in struct {
+			Query   string `json:"query"`
+			Session string `json:"session"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &in)
+		s := rt.get()
+		session := store.CleanSession(firstNonEmpty(in.Session, s.CurrentChar, "main"))
+		cols := profileFor(cfg.DataRoot, s, session).RAG.Collections
+		query := strings.TrimSpace(in.Query)
+		rinfo := map[string]any{"enabled": true, "query": query, "input_collections": cols, "used_collections": cols, "reason": "empty_query"}
+		if query == "" {
+			writeJSON(w, map[string]any{"ok": false, "error": "empty query", "session": session, "collections": cols, "route": rinfo})
+			return
+		}
+		if len(cols) == 0 {
+			rinfo["reason"] = "no_collections"
+			writeJSON(w, map[string]any{"ok": true, "session": session, "collections": cols, "route": rinfo})
+			return
+		}
+		_, rinfo = routeRecallCollections(r.Context(), s, cols, query)
+		writeJSON(w, map[string]any{"ok": true, "session": session, "collections": cols, "route": rinfo})
 	})
 
 	// Memory test probe: POST {"query":"..."} -> the raw MCP response, so the
@@ -3085,6 +3154,12 @@ func mcpTimeout(s settings.Settings) time.Duration {
 }
 
 func searchMCP(ctx context.Context, s settings.Settings, root, session, query string) (string, error) {
+	return searchMCPCollections(ctx, s, query, recallCSV(root, s, session))
+}
+
+// searchMCPCollections is searchMCP with an explicit collection CSV override
+// (used by the reranker collection router, and by the Memory page probe).
+func searchMCPCollections(ctx context.Context, s settings.Settings, query, collections string) (string, error) {
 	timeout := mcpTimeout(s)
 	// Detach from the request context: a mid-search client disconnect (or any
 	// parent cancel) used to abort search_memory and leave the turn with no
@@ -3094,7 +3169,7 @@ func searchMCP(ctx context.Context, s settings.Settings, root, session, query st
 	searchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	text, err := mcp.NewWithTimeout(firstNonEmpty(s.MCPURL, "http://192.168.10.2:8199"), timeout).
-		Search(searchCtx, query, recallCSV(root, s, session))
+		Search(searchCtx, query, collections)
 	if err != nil && errors.Is(err, context.DeadlineExceeded) {
 		return "", fmt.Errorf("mcp search timeout (%s): %w", timeout, err)
 	}
@@ -3144,13 +3219,41 @@ func resolveMCP(ctx context.Context, s settings.Settings, root, session string, 
 		info["chars"] = 0
 		return nil, info, nil
 	}
-	query := lastUserText(chat)
+	rawQuery := lastUserText(chat)
+	info["raw_query"] = rawQuery
+	query := rawQuery
+	// Optional LLM query rewrite: turn an elliptical follow-up into a
+	// standalone retrieval query. Fail-open: on error/timeout keep rawQuery.
+	if s.RAGQueryRewriteEnabled && rawQuery != "" {
+		rewritten, rinfo := rewriteRecallQuery(ctx, s, chat)
+		info["query_rewrite"] = rinfo
+		if rewritten != "" {
+			query = rewritten
+		}
+	}
 	info["query"] = query
 	if query == "" {
 		info["chars"] = 0
 		return nil, info, nil
 	}
-	text, err := searchMCP(ctx, s, root, session, query)
+	// Optional reranker collection routing. It compares the CURRENT USER
+	// MESSAGE (not the rewritten query — tested: rewrites can confuse the
+	// reranker) against each recall collection's probe sentence.
+	usedCols := col
+	if s.RAGRerankEnabled {
+		cols := profileFor(root, s, session).RAG.Collections
+		picked, rinfo := routeRecallCollections(ctx, s, cols, rawQuery)
+		info["route"] = rinfo
+		info["selected_collection"] = firstNonEmpty(strings.Join(picked, ","), "(none)")
+		usedCols = strings.Join(picked, ",")
+	}
+	if usedCols == "" {
+		usedCols = col
+	}
+	if _, ok := info["selected_collection"]; !ok {
+		info["selected_collection"] = firstNonEmpty(usedCols, "(none)")
+	}
+	text, err := searchMCPCollections(ctx, s, query, usedCols)
 	if err != nil {
 		info["error"] = err.Error()
 		info["chars"] = 0

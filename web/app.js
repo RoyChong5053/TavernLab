@@ -1729,9 +1729,12 @@ async function refreshAuditRecent() {
   const selId = $('#audit-list').value;
   const html = rows.map((r) => {
     const mem = r.memory || {};
-    const memLabel = mem.enabled
+    let memLabel = mem.enabled
       ? (mem.error ? '⚠ error' : (mem.recall ? `${fmtNum(mem.hits || 0)} hits · ${fmtNum(mem.chars || 0)}c` : 'none'))
       : 'off';
+    if (mem.enabled && !mem.error && mem.selected_collection && mem.selected_collection !== mem.collection) {
+      memLabel += ` → ${mem.selected_collection}`;
+    }
     const used = r.total_tokens || 0;
     const maxInput = r.window || r.budget_tokens || 0;
     const pct = pctWidth(used, maxInput);
@@ -1892,13 +1895,43 @@ function renderAuditMemory(a) {
   } else {
     hitsHtml = '<div class="meta">no recalled content stored in this record</div>';
   }
-  el.innerHTML = `<div class="audit-card-head"><div><b>Memory recall (mneme)</b><div class="meta">Retrieved once from the latest user message and injected as the RAG block.</div></div><div>${status}</div></div>
+  const usedColl = mem.selected_collection || mem.collection || '—';
+  const rt = mem.route && typeof mem.route === 'object' ? mem.route : null;
+  let routeHtml = '';
+  if (rt) {
+    const used = Array.isArray(rt.used_collections) ? rt.used_collections.join(', ') : (rt.used_collections || '');
+    const cands = Array.isArray(rt.candidates)
+      ? rt.candidates.map((c) => `${c.collection}=${Number(c.score).toFixed(3)}`).join(' · ')
+      : '';
+    let line = `enabled · reason ${rt.reason || '?'} · used [${used || '(none)'}]`;
+    if (rt.picked) line += ` · picked ${rt.picked}`;
+    if (rt.margin != null && isFinite(Number(rt.margin))) line += ` · margin ${Number(rt.margin).toFixed(3)} (min ${Number(rt.threshold || 0).toFixed(2)})`;
+    if (rt.latency_ms != null) line += ` · ${fmtNum(rt.latency_ms)} ms`;
+    if (rt.error) line += ` · ⚠ ${rt.error}`;
+    routeHtml = `<div class="audit-query"><span class="meta">Collection router</span> ${esc(line)}${cands ? `<div class="meta" style="margin-top:4px">scores: ${esc(cands)}</div>` : ''}</div>`;
+  }
+  const rw = mem.query_rewrite && typeof mem.query_rewrite === 'object' ? mem.query_rewrite : null;
+  let rewriteHtml = '';
+  if (rw) {
+    const parts = [
+      rw.applied ? 'applied' : ('fallback' + (rw.reason ? ' (' + rw.reason + ')' : '')),
+      rw.model ? 'model ' + rw.model : '',
+      rw.latency_ms != null ? fmtNum(rw.latency_ms) + ' ms' : '',
+      rw.error ? '⚠ ' + rw.error : '',
+    ].filter(Boolean);
+    rewriteHtml = `<div class="audit-query"><span class="meta">Query rewrite</span> ${esc(parts.join(' · '))}</div>`;
+  }
+  el.innerHTML = `<div class="audit-card-head"><div><b>Memory recall (mneme)</b><div class="meta">Retrieved once from the latest user message (optionally rewritten/routed) and injected as the RAG block.</div></div><div>${status}</div></div>
     <div class="audit-meta-grid">
-      <div><span class="meta">Collection</span><div>${esc(mem.collection || '—')}</div></div>
+      <div><span class="meta">Configured collection</span><div>${esc(mem.collection || '—')}</div></div>
+      <div><span class="meta">Used collection</span><div>${esc(usedColl)}</div></div>
       <div><span class="meta">Hits / chars</span><div>${fmtNum(mem.hits || 0)} hit(s) · ${fmtNum(mem.chars || 0)} chars</div></div>
       <div><span class="meta">Recall enabled</span><div>${mem.enabled ? 'yes' : 'no'}${mem.recall === false ? ' · no collection' : ''}</div></div>
     </div>
+    ${routeHtml}
+    ${rewriteHtml}
     ${mem.error ? `<div class="audit-flag bad" style="margin-top:8px">⚠ ${esc(mem.error)}</div>` : ''}
+    ${mem.raw_query && mem.raw_query !== mem.query ? `<div class="audit-query"><span class="meta">Raw query</span> ${esc(mem.raw_query)}</div>` : ''}
     ${mem.query ? `<div class="audit-query"><span class="meta">Query</span> ${esc(mem.query)}</div>` : ''}
     ${hitsHtml}`;
 }
@@ -2259,6 +2292,89 @@ $('#char-file').onchange = async (e) => {
 // page always shows the ACTIVE character's values — never a hidden global.
 let memAvailable = null; // cached /api/mcp/collections
 let memPromptDefault = ''; // built-in distill prompt, used to keep "untouched" = default
+let memRouteDefaults = {}; // built-in reranker probe sentences
+let memRouteCustom = {}; // per-collection custom overrides (settings.rag_route_probes)
+
+function applyRecallEnhanceSettings(s) {
+  if (!s) return;
+  if ($('#mem-rerank-enabled')) $('#mem-rerank-enabled').checked = !!s.rag_rerank_enabled;
+  if ($('#mem-rerank-url')) $('#mem-rerank-url').value = s.rag_rerank_url || '';
+  if ($('#mem-rerank-margin')) $('#mem-rerank-margin').value = s.rag_rerank_margin ?? 0.15;
+  if ($('#mem-rewrite-enabled')) $('#mem-rewrite-enabled').checked = !!s.rag_query_rewrite_enabled;
+  if ($('#mem-rewrite-model')) $('#mem-rewrite-model').textContent = s.rag_query_model || 'auto-chat';
+  memRouteDefaults = s.rag_route_probes_default || {};
+  memRouteCustom = s.rag_route_probes || {};
+  if (memAvailable) renderRouteProbes(memAvailable);
+}
+
+function renderRouteProbes(list) {
+  const wrap = $('#mem-probes');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const names = [];
+  for (const c of (list || [])) names.push(c.name);
+  for (const name of Object.keys(memRouteCustom || {})) {
+    if (!names.includes(name)) names.push(name);
+  }
+  if (!names.length) {
+    const m = document.createElement('span');
+    m.className = 'meta';
+    m.textContent = 'No collections available (mneme unreachable?).';
+    wrap.appendChild(m);
+    return;
+  }
+  for (const name of names) {
+    const box = document.createElement('div');
+    box.className = 'coll-item';
+    box.style.cursor = 'default';
+    const head = document.createElement('div');
+    head.className = 'coll-text';
+    const n = document.createElement('span');
+    n.className = 'coll-name';
+    n.textContent = name;
+    const m = document.createElement('span');
+    m.className = 'coll-meta';
+    m.textContent = memRouteCustom[name] ? 'custom probe' : 'preset probe';
+    head.append(n, m);
+    const ta = document.createElement('textarea');
+    ta.rows = 2;
+    ta.dataset.probe = name;
+    ta.style.width = '100%';
+    ta.style.minHeight = '46px';
+    ta.placeholder = memRouteDefaults[name] || `关于 ${name} 的记忆、资料或知识`;
+    ta.value = memRouteCustom[name] || memRouteDefaults[name] || `关于 ${name} 的记忆、资料或知识`;
+    box.append(head, ta);
+    wrap.appendChild(box);
+  }
+}
+
+async function saveRecallEnhanceSettings(silent) {
+  const tas = document.querySelectorAll('#mem-probes textarea[data-probe]');
+  let probes = memRouteCustom || {};
+  if (tas.length) {
+    probes = {};
+    tas.forEach((ta) => {
+      const name = ta.dataset.probe;
+      const v = ta.value.trim();
+      const def = memRouteDefaults[name] || '';
+      if (v && v !== def) probes[name] = v;
+    });
+  }
+  const body = {
+    rag_rerank_enabled: !!($('#mem-rerank-enabled') && $('#mem-rerank-enabled').checked),
+    rag_rerank_url: ($('#mem-rerank-url') ? $('#mem-rerank-url').value : '').trim(),
+    rag_rerank_margin: +($('#mem-rerank-margin') ? $('#mem-rerank-margin').value : 0.15) || 0,
+    rag_query_rewrite_enabled: !!($('#mem-rewrite-enabled') && $('#mem-rewrite-enabled').checked),
+    rag_route_probes: probes,
+  };
+  const r = await api('/api/settings', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  memRouteCustom = probes;
+  if ($('#mem-enhance-saved')) $('#mem-enhance-saved').textContent = 'Saved ' + new Date().toLocaleTimeString();
+  if (!silent) toast('Recall enhancement settings saved');
+}
 
 async function ensureCollections() {
   if (memAvailable) return memAvailable;
@@ -2376,15 +2492,18 @@ async function loadMemoryProfile() {
   const title = $('#mem-char-title');
   if (title) title.textContent = 'Current profile: ' + char;
   try {
-    const [prof, dist] = await Promise.all([
+    const [prof, dist, sset] = await Promise.all([
       (await api('/api/characters/' + encodeURIComponent(char))).json(),
       (await api('/api/distilled?session=' + encodeURIComponent(char))).json(),
+      (await api('/api/settings')).json(),
     ]);
     const list = await ensureCollections();
     const recall = prof.recall_collections || [];
     const write = prof.write_collection || '';
     renderRecall(list, recall);
     renderWrite(list, write);
+    applyRecallEnhanceSettings(sset);
+    renderRouteProbes(list);
     const badges = $('#mem-char-badges');
     if (badges) {
       badges.textContent = '';
@@ -2483,6 +2602,7 @@ async function loadServerSettings() {
     const s = await (await api('/api/settings')).json();
     if (s.upstream) $('#set-upstream').value = s.upstream;
     if (s.rerank_url) $('#set-rerank').value = s.rerank_url;
+    applyRecallEnhanceSettings(s);
     if (s.max_input_tokens) settings.max_input_tokens = s.max_input_tokens;
     if (s.headroom != null) settings.headroom = s.headroom;
     if (s.history_min_turns) settings.history_min_turns = s.history_min_turns;
@@ -2524,6 +2644,41 @@ async function saveDistillModuleSetting(patch, label) {
     saveDistillModuleSetting(patch, label).catch((e) => toast('Save failed: ' + e.message, 'err'));
   });
 });
+$('#btn-mem-enhance-save') && ($('#btn-mem-enhance-save').onclick = () => asyncAction($('#btn-mem-enhance-save'), () => saveRecallEnhanceSettings(false)));
+['mem-rerank-enabled', 'mem-rewrite-enabled', 'mem-rerank-url', 'mem-rerank-margin'].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('change', () => {
+    saveRecallEnhanceSettings(true).catch((e) => toast('Save failed: ' + e.message, 'err'));
+  });
+});
+$('#btn-mem-route-test') && ($('#btn-mem-route-test').onclick = () => asyncAction($('#btn-mem-route-test'), async () => {
+  const q = ($('#mem-route-q') ? $('#mem-route-q').value : '').trim();
+  const out = $('#mem-route-out');
+  if (!q) { if (out) out.textContent = 'Type a query first.'; return; }
+  if (out) out.textContent = 'Testing route…';
+  const r = await api('/api/memory/route', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: q, session: settings.char }),
+  });
+  const j = await r.json();
+  if (!out) return;
+  if (!j.ok) { out.textContent = j.error || ('HTTP ' + r.status); return; }
+  const rt = j.route || {};
+  const used = (rt.used_collections || []).join(', ') || '(none)';
+  let html = `Used: <b>${esc(used)}</b> · reason: ${esc(rt.reason || '?')}`;
+  if (rt.latency_ms != null) html += ` · ${fmtNum(rt.latency_ms)} ms`;
+  if (rt.error) html += ` · <span class="audit-flag bad">${esc(rt.error)}</span>`;
+  const cands = Array.isArray(rt.candidates) ? rt.candidates : [];
+  if (cands.length) {
+    html += '<br>' + cands.map((c) => `${esc(c.collection)}: ${Number(c.score).toFixed(3)}`).join(' · ');
+    html += ` · margin ${Number(rt.margin || 0).toFixed(3)} (min ${Number(rt.threshold || 0).toFixed(2)})`;
+  } else if (rt.reason === 'single_collection') {
+    html += '<br>(only one recall collection for this character — routing is a no-op)';
+  } else if (rt.reason === 'no_collections') {
+    html += '<br>(this character has no recall collections)';
+  }
+  out.innerHTML = html;
+}));
 $('#btn-mem-distill-run') && ($('#btn-mem-distill-run').onclick = () => asyncAction($('#btn-mem-distill-run'), async () => {
   if ($('#mem-distill-meta')) $('#mem-distill-meta').textContent = 'Distilling… (may take a while, keep this page open)';
   const r = await api('/api/distilled/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session: settings.char }) });

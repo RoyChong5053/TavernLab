@@ -192,6 +192,30 @@
         </div>
       </div>
 
+      <div class="glass pad form" id="mem-enhance">
+        <div class="row"><b>Recall enhancements</b><span class="meta">Optional modules; each has its own switch. Both fail open to the current recall behaviour.</span></div>
+        <div class="row">
+          <label><input type="checkbox" id="mem-rerank-enabled"> Reranker collection routing</label>
+          <label>Reranker URL <input id="mem-rerank-url" size="26" placeholder="(use expression reranker / 11437)"></label>
+          <label>Min margin <input id="mem-rerank-margin" type="number" step="0.01" min="0" value="0.15" style="width:72px"></label>
+          <button id="btn-mem-enhance-save" class="primary">Save recall settings</button>
+          <span id="mem-enhance-saved" class="meta"></span>
+        </div>
+        <div class="row">
+          <label><input type="checkbox" id="mem-rewrite-enabled"> LLM standalone query rewrite</label>
+          <span class="meta">uses the Distill model: <b id="mem-rewrite-model">—</b> (same as Distilled Memory; empty = main model)</span>
+        </div>
+        <details id="mem-probes-wrap">
+          <summary>Routing probe sentences <span class="meta">reranker compares the current user message against these; edit freely, blank = built-in preset</span></summary>
+          <div id="mem-probes" style="display:grid;gap:8px;margin-top:8px"></div>
+        </details>
+        <div class="row" style="margin-top:8px">
+          <input id="mem-route-q" size="32" placeholder="Test routing query, e.g. swap也是个问题">
+          <button id="btn-mem-route-test" class="meta">Test route</button>
+        </div>
+        <div id="mem-route-out" class="meta">Route scores appear here (uses this character's recall collections).</div>
+      </div>
+
       <div class="glass pad form">
         <div class="row"><b>Character memory</b><span class="meta">One box per [TAG] section; [STATE] is always present, the rest age out by date and are re-indexed</span>
           <button id="btn-mem-rebuild" class="meta" title="Rebuild the fact table from distilled_memory rows in chat.jsonl (no LLM call)">Backfill records</button>
