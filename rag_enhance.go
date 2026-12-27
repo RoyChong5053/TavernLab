@@ -194,7 +194,49 @@ const ragRewritePrompt = `你是 TavernLab 的检索查询改写器。根据最�
 1. 如果当前消息省略、指代或承接上一轮（例如“swap也是个问题”“你觉得怎么样”“你还记得吗”），用最近对话补全主语和关键名词。
 2. 如果当前消息本身完整独立，保留原意和关键词，只做最小整理。
 3. 保留所有专有名词、型号、书名、技术词；不要回答问题，不要解释，不要输出标签或关键词列表。
-4. 只输出改写后的这一句查询本身，控制在 60~120 字以内。`
+4. 只输出改写后的这一句查询本身，不要使用 Markdown、引号或前缀，控制在 60~120 字以内。`
+
+// ragContextCues are the anaphoric / continuation markers that make a short
+// follow-up depend on the previous turn. Messages without any of these (e.g.
+// "奥修怎么看待静心和观察者", "手机被杀后台通知就收不到了") are treated as
+// self-contained and skip the extra LLM call entirely.
+var ragContextCues = []string{
+	"这个", "那个", "这些", "那些", "这件事", "那件事", "它", "它们",
+	"上述", "上面", "前面", "刚才", "刚刚", "上次", "之前", "继续", "接着",
+	"还有", "另外", "然后", "所以", "但是", "不过", "也是", "也", "呢",
+	"还记得", "记得", "你说的", "怎么办", "你觉得", "你认为",
+	"换一个", "详细", "举例", "展开", "再说", "同样",
+}
+
+// ragNeedsContextualization reports whether a message likely needs the
+// previous turns to be understood. Long standalone messages skip the rewriter
+// to avoid wasting an LLM round trip (5-15s with reasoning models) and to
+// prevent the model from contaminating a topic switch with old context.
+func ragNeedsContextualization(current string) bool {
+	t := strings.TrimSpace(current)
+	if t == "" {
+		return false
+	}
+	// Long messages are almost always self-contained; still rewrite if they
+	// explicitly point back at previous context.
+	long := utf8.RuneCountInString(t) >= 60
+	for _, cue := range ragContextCues {
+		if strings.Contains(t, cue) {
+			// "也" alone matches too broadly; only treat it as a cue when the
+			// marker is strong or the message is too short to stand alone.
+			if cue == "也" && utf8.RuneCountInString(t) > 12 {
+				continue
+			}
+			return true
+		}
+	}
+	if long {
+		return false
+	}
+	// Very short fragments (<= 6 runes) are usually responses like "展开说说"
+	// or "为什么" even without an explicit marker.
+	return utf8.RuneCountInString(t) <= 6
+}
 
 // rewriteRecallQuery asks the distill/auto-agent model for one standalone
 // retrieval query. It is only called when there is previous conversation to
@@ -213,23 +255,30 @@ func rewriteRecallQuery(ctx context.Context, s settings.Settings, chat []engine.
 		info["reason"] = "no_context"
 		return "", info
 	}
+	if !ragNeedsContextualization(current) {
+		info["reason"] = "self_contained"
+		return "", info
+	}
 	if strings.TrimSpace(s.Upstream) == "" {
 		info["reason"] = "no_upstream"
 		info["fallback"] = true
 		return "", info
 	}
 	userContent := "最近对话（按时间顺序）：\n" + contextText + "\n\n当前用户消息：" + current + "\n\n只输出改写后的检索查询："
+	// auto-agent is a reasoning model: it can spend a few hundred tokens on
+	// reasoning before the answer. 1024 leaves room for that (512 truncated
+	// ~2/3 of live calls to empty content); 30s covers its slower tail.
 	body, _ := json.Marshal(map[string]any{
 		"model":       ragQueryModel(s),
 		"stream":      false,
-		"max_tokens":  512,
+		"max_tokens":  1024,
 		"temperature": 0,
 		"messages": []map[string]any{
 			{"role": "system", "content": ragRewritePrompt},
 			{"role": "user", "content": userContent},
 		},
 	})
-	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, strings.TrimRight(s.Upstream, "/")+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
@@ -350,7 +399,9 @@ func cleanRewrittenQuery(s string) string {
 		if ln == "" {
 			continue
 		}
-		for _, prefix := range []string{"改写后的查询：", "改写后的检索查询：", "检索查询：", "查询：", "Query:", "query:", "- "} {
+		ln = strings.NewReplacer("**", "", "__", "", "##", "").Replace(ln)
+		ln = strings.TrimSpace(ln)
+		for _, prefix := range []string{"改写后的查询：", "改写后的检索查询：", "检索查询：", "查询：", "Query:", "query:", "- ", "* "} {
 			if strings.HasPrefix(ln, prefix) {
 				ln = strings.TrimSpace(strings.TrimPrefix(ln, prefix))
 			}
@@ -359,6 +410,13 @@ func cleanRewrittenQuery(s string) string {
 		ln = strings.TrimSpace(ln)
 		if ln == "" {
 			continue
+		}
+		// The prompt asks for one query; if a reasoning model still appends a
+		// second explanatory sentence, keep only the first one.
+		if i := strings.IndexAny(ln, "。！？!?"); i > 0 && i < len(ln)-1 {
+			if first := strings.TrimSpace(ln[:i]); utf8.RuneCountInString(first) >= 12 {
+				ln = first
+			}
 		}
 		if utf8.RuneCountInString(ln) > 240 {
 			ln = capRunes(ln, 240)

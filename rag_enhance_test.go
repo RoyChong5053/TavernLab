@@ -170,3 +170,58 @@ func TestRewriteRecallQuerySkipsWithoutContextAndFallsBackOnError(t *testing.T) 
 		t.Fatalf("error = %v", info["error"])
 	}
 }
+
+func TestRagNeedsContextualizationSkipsSelfContainedMessages(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want bool
+	}{
+		{"swap也是个问题", true},
+		{"你觉得怎么样", true},
+		{"你还记得吗", true},
+		{"那奥修呢", true},
+		{"展开说说", true},
+		{"奥修怎么看待静心和观察者", false},
+		{"手机被杀后台通知就收不到了，是不是ColorOS的锅", false},
+		{"今天天气怎么样", false},
+		{"帮我写一段 Go 的并发限流器代码，要求支持 context 取消和令牌桶算法", false},
+	}
+	for _, c := range cases {
+		if got := ragNeedsContextualization(c.msg); got != c.want {
+			t.Errorf("ragNeedsContextualization(%q) = %v, want %v", c.msg, got, c.want)
+		}
+	}
+}
+
+func TestRewriteRecallQuerySkipsSelfContainedWithoutCallingUpstream(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		http.Error(w, "should not be called", 500)
+	}))
+	defer srv.Close()
+	s := settings.Settings{Upstream: srv.URL}
+	chat := []engine.Message{
+		{Role: "user", Content: "上一轮聊了手机通知"},
+		{Role: "assistant", Content: "嗯。"},
+		{Role: "user", Content: "奥修怎么看待静心和观察者"},
+	}
+	q, info := rewriteRecallQuery(context.Background(), s, chat)
+	if q != "" || called || info["reason"] != "self_contained" || info["fallback"] == true {
+		t.Fatalf("q=%q called=%v info=%#v", q, called, info)
+	}
+}
+
+func TestCleanRewrittenQueryStripsMarkdownAndKeepsOneSentence(t *testing.T) {
+	in := "**检索查询：** ColorOS 后台被杀导致通知收不到，并且 swap 内存交换也有影响，请结合电池优化白名单排查。后面还有一句解释，不应该保留。"
+	got := cleanRewrittenQuery(in)
+	if strings.Contains(got, "**") || strings.Contains(got, "\n") {
+		t.Fatalf("got = %q", got)
+	}
+	if !strings.HasPrefix(got, "ColorOS 后台被杀") {
+		t.Fatalf("got = %q", got)
+	}
+	if strings.Contains(got, "后面还有") {
+		t.Fatalf("kept trailing explanation: %q", got)
+	}
+}
