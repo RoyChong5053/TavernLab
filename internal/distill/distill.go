@@ -1178,7 +1178,10 @@ func BuildLogUser(recentLogs, movement, timeline string) string {
 	}
 	sb.WriteString("[New Messages]\n")
 	sb.WriteString(timeline)
-	sb.WriteString("\n")
+	sb.WriteString("\n\n[Output requirement — CRITICAL]\n")
+	sb.WriteString("You are not chatting and must not reply to the conversation or write a paragraph summary. ")
+	sb.WriteString("Return ONLY the [LOG] header followed by new line(s) formatted `[DD-MM-YYYY HH:MM] <event>`; ")
+	sb.WriteString("if there is no new event, return exactly `[LOG]`. No prose, no Markdown, no commentary.\n")
 	return sb.String()
 }
 
@@ -1196,6 +1199,9 @@ func BuildStateUser(state, recentLogs string) string {
 		sb.WriteString("\n[Recent Logs]\n")
 		sb.WriteString(s + "\n")
 	}
+	sb.WriteString("\n[Output requirement — CRITICAL]\n")
+	sb.WriteString("You are not chatting. Return ONLY the [STATE] header followed by updated day line(s) formatted `[DD-MM-YYYY] <concise summary>`; ")
+	sb.WriteString("if nothing changed, return exactly `[STATE]`. No prose, no Markdown, no commentary.\n")
 	return sb.String()
 }
 
