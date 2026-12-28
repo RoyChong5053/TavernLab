@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,7 +58,9 @@ func TestNormalizeModulesCoercesListLevels(t *testing.T) {
 
 func TestListInputsBuildsDistilledLog(t *testing.T) {
 	root := t.TempDir()
-	sheet := "[USER STATE]\n[25-09-2026] ok\n\n[LOG]\n[25-09-2026 10:00] a\n[26-09-2026 11:00] b"
+	d1 := time.Now().AddDate(0, 0, -1).Format("02-01-2006")
+	d2 := time.Now().Format("02-01-2006")
+	sheet := "[USER STATE]\n[" + d2 + "] ok\n\n[LOG]\n[" + d1 + " 10:00] a\n[" + d2 + " 11:00] b"
 	if err := distill.Save(root, "阿离", sheet); err != nil {
 		t.Fatal(err)
 	}
@@ -615,5 +618,37 @@ func TestContextConfigHasNoOutputReserve(t *testing.T) {
 	}
 	if cfg.MaxInput-cfg.Headroom != 32768-4096 {
 		t.Fatalf("soft target must come only from max input minus headroom")
+	}
+}
+
+func TestForwardDistillDoesNotRetryParsedProse(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"（*Leer 笑了笑*）**Leer乐儿** [28-12-2026 12:55]: 好的"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+	s := settings.Settings{Upstream: srv.URL}
+	rec := distill.RunAudit{Session: "t", Kind: "log"}
+	_, _, outcome, _ := forwardDistill(srv.Client(), s, "auto-agent", 100, "sys", "user", &rec, func() {}, distill.ParseLogDelta)
+	if calls != 1 {
+		t.Fatalf("parse-failed prose must not be retried: calls=%d", calls)
+	}
+	if outcome != "parse-failed" || len(rec.Attempts) != 1 {
+		t.Fatalf("outcome=%q attempts=%d", outcome, len(rec.Attempts))
+	}
+
+	// An empty response is retryable once (truncation/empty is transient).
+	calls = 0
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}`)
+	}))
+	defer empty.Close()
+	s.Upstream = empty.URL
+	rec = distill.RunAudit{Session: "t", Kind: "log"}
+	_, _, outcome, _ = forwardDistill(empty.Client(), s, "auto-agent", 100, "sys", "user", &rec, func() {}, distill.ParseLogDelta)
+	if calls != 2 || outcome != "empty-delta" {
+		t.Fatalf("empty response should retry once: calls=%d outcome=%q", calls, outcome)
 	}
 }

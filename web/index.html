@@ -161,9 +161,15 @@
         <b>Distilled Memory <span class="meta">module settings (pinned at top)</span></b>
         <div class="row">
           <label class="meta"><input type="checkbox" id="mem-distill-enabled"> Auto-distill this character</label>
-          <label>Every <input id="mem-distill-interval" type="number" min="1" value="8" style="width:56px"> user turns</label>
+          <label>Logs every <input id="mem-distill-log-interval" type="number" min="1" value="4" style="width:56px"> user turns</label>
+          <label>State every <input id="mem-distill-state-interval" type="number" min="1" value="10" style="width:56px"> user turns</label>
           <button id="btn-mem-profile-save" class="primary">Save profile</button>
           <span id="mem-profile-saved" class="meta"></span>
+        </div>
+        <div class="row">
+          <label>Logs injected <input id="mem-log-days" type="number" min="1" value="3" style="width:56px"> days</label>
+          <label>State injected <input id="mem-state-days" type="number" min="1" value="7" style="width:56px"> days</label>
+          <span class="meta">L2 logs keep the newest N days; L1 state is a per-day summary over the newest M days</span>
         </div>
         <div class="row">
           <label>Distill model <select id="mem-distill-model" style="max-width:320px"><option value="">(main chat model)</option></select>
@@ -183,11 +189,15 @@
           <select id="mem-write" style="max-width:260px"><option value="">(none)</option></select>
         </label>
 
-        <label>Distill prompt (per character; always shown, edit freely)
-          <textarea id="mem-distill-prompt" rows="8"></textarea>
+        <label>User Logs prompt (L2; detailed timestamped events from new chat; per character, editable)
+          <textarea id="mem-distill-log-prompt" rows="8"></textarea>
+        </label>
+        <label>User State prompt (L1; concise per-day summary distilled from the clean user logs; per character, editable)
+          <textarea id="mem-distill-state-prompt" rows="8"></textarea>
         </label>
         <div class="row">
-          <button id="btn-mem-distill-run" class="primary">Distill now</button>
+          <button id="btn-mem-distill-log-run" class="primary">Distill logs now</button>
+          <button id="btn-mem-distill-state-run">Distill state now</button>
           <span id="mem-distill-meta" class="meta">—</span>
         </div>
       </div>

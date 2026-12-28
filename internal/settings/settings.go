@@ -55,18 +55,24 @@ type Settings struct {
 	// UserTimezone is the IANA zone the time_anchor (and distillation
 	// timestamp) renders in, so the anchor is correct even when the server
 	// runs in another zone. Default Asia/Kuala_Lumpur.
-	UserTimezone      string `json:"user_timezone,omitempty"`
-	DistillEnabled    bool   `json:"distill_enabled"`               // auto-distill every N user turns
-	DistillInterval   int    `json:"distill_interval,omitempty"`    // user turns between runs (default 8)
-	DistillMaxChars   int    `json:"distill_max_chars,omitempty"`   // fact-sheet character budget (default 4000)
-	DistillRetainDays int    `json:"distill_retain_days,omitempty"` // always keep at least N days (default 3)
+	UserTimezone         string `json:"user_timezone,omitempty"`
+	DistillEnabled       bool   `json:"distill_enabled"`                  // auto-distill every N user turns
+	DistillInterval      int    `json:"distill_interval,omitempty"`       // legacy alias for DistillLogInterval
+	DistillLogInterval   int    `json:"distill_log_interval,omitempty"`   // user turns between L2 log runs (default 4)
+	DistillStateInterval int    `json:"distill_state_interval,omitempty"` // user turns between L1 state runs (default 10)
+	DistillLogDays       int    `json:"distill_log_days,omitempty"`       // days of L2 logs injected into context (default 3)
+	DistillStateDays     int    `json:"distill_state_days,omitempty"`     // days of L1 state injected into context (default 7)
+	DistillStatePrompt   string `json:"distill_state_prompt,omitempty"`   // empty = built-in DefaultStatePrompt
+	DistillMaxChars      int    `json:"distill_max_chars,omitempty"`      // fact-sheet character budget (default 4000)
+	DistillRetainDays    int    `json:"distill_retain_days,omitempty"`    // always keep at least N days (default 3)
 	// Code-side retention guards (the LLM never deletes; these enforce size).
 	DistillStateMaxDays  int    `json:"distill_state_max_days,omitempty"`  // max [USER STATE] days (default 30)
 	DistillMaxLogPerDay  int    `json:"distill_max_log_per_day,omitempty"` // max [LOG] entries per day (default 40)
 	DistillMaxEntryChars int    `json:"distill_max_entry_chars,omitempty"` // max chars per log entry (default 300)
 	DistillMaxTokens     int    `json:"distill_max_tokens,omitempty"`      // reply tokens per extraction (default 8192; thinking models spend it on reasoning)
 	DistillModel         string `json:"distill_model,omitempty"`           // empty = main model
-	DistillPrompt        string `json:"distill_prompt,omitempty"`          // empty = built-in default
+	DistillPrompt        string `json:"distill_prompt,omitempty"`          // legacy/global L2 log prompt; empty = built-in default
+	DistillLogPrompt     string `json:"distill_log_prompt,omitempty"`      // global L2 log prompt (empty = built-in)
 	// ChatModel is the single source of truth for the main chat model used by
 	// the WebUI, the Flutter app and (via fallback) titles/distillation. It is
 	// the one model alias TavernLab sends when the client omits one. Empty =
@@ -128,10 +134,14 @@ func Defaults() Settings {
 		LocationStaleMin:     30,
 		LocationEnabled:      true,
 		UserTimezone:         "Asia/Kuala_Lumpur",
-		DistillInterval:      8,
+		DistillInterval:      4,
+		DistillLogInterval:   4,
+		DistillStateInterval: 10,
+		DistillLogDays:       3,
+		DistillStateDays:     7,
 		DistillMaxChars:      4000,
 		DistillRetainDays:    3,
-		DistillStateMaxDays:  30,
+		DistillStateMaxDays:  7,
 		DistillMaxLogPerDay:  40,
 		DistillMaxEntryChars: 300,
 		DistillMaxTokens:     8192,
@@ -240,6 +250,22 @@ func Load(root string) Settings {
 	s.DistillEnabled = f.DistillEnabled
 	if f.DistillInterval > 0 {
 		s.DistillInterval = f.DistillInterval
+		s.DistillLogInterval = f.DistillInterval
+	}
+	if f.DistillLogInterval > 0 {
+		s.DistillLogInterval = f.DistillLogInterval
+	}
+	if f.DistillStateInterval > 0 {
+		s.DistillStateInterval = f.DistillStateInterval
+	}
+	if f.DistillLogDays > 0 {
+		s.DistillLogDays = f.DistillLogDays
+	}
+	if f.DistillStateDays > 0 {
+		s.DistillStateDays = f.DistillStateDays
+	}
+	if f.DistillStatePrompt != "" {
+		s.DistillStatePrompt = f.DistillStatePrompt
 	}
 	if f.DistillMaxChars > 0 {
 		s.DistillMaxChars = f.DistillMaxChars
@@ -264,6 +290,11 @@ func Load(root string) Settings {
 	}
 	if f.DistillPrompt != "" {
 		s.DistillPrompt = f.DistillPrompt
+	}
+	if f.DistillLogPrompt != "" {
+		s.DistillLogPrompt = f.DistillLogPrompt
+	} else if f.DistillPrompt != "" {
+		s.DistillLogPrompt = f.DistillPrompt
 	}
 	if f.DistillRecentLogs > 0 {
 		s.DistillRecentLogs = f.DistillRecentLogs

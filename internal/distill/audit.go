@@ -22,6 +22,7 @@ type RunAudit struct {
 	ID        string `json:"id"`
 	Time      string `json:"time"`
 	Session   string `json:"session"`
+	Kind      string `json:"kind,omitempty"` // log | state
 	Force     bool   `json:"force"`
 	Model     string `json:"model"`
 	MaxTokens int    `json:"max_tokens"`

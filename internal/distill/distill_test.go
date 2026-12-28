@@ -2,6 +2,7 @@ package distill
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -294,5 +295,85 @@ func TestUnparsedDatedLines(t *testing.T) {
 	// A properly parsed ISO line must not be reported.
 	if got := UnparsedDatedLines("[LOG]\n[2026-09-25 10:00] fine"); len(got) != 0 {
 		t.Fatalf("parsed ISO line flagged as unparsed: %v", got)
+	}
+}
+
+func TestParseStrictDeltaRejectsRoleplay(t *testing.T) {
+	roleplay := "（*Leer 眨了眨眼*）\n\n**Leer乐儿** [28-12-2026 12:55]: 好的，我来陪你聊聊。"
+	if _, err := ParseLogDelta(roleplay); err == nil {
+		t.Fatal("roleplay prose must be rejected")
+	}
+	timestampHeading := "[28-12-2026 12:55] 模型跑不平，我就把它当随机数发生器用"
+	if _, err := ParseLogDelta(timestampHeading); err == nil {
+		t.Fatal("a bare timestamped prose line without [LOG] must be rejected")
+	}
+	entries, err := ParseLogDelta("[LOG]\n[28-12-2026 12:55] 起床，手机电量异常\n[2026-12-28 13:10] 检查后台进程")
+	if err != nil {
+		t.Fatalf("valid log delta rejected: %v", err)
+	}
+	if len(entries) != 2 || entries[1].Date != "28-12-2026" || entries[1].Time != "13:10" {
+		t.Fatalf("unexpected entries: %+v", entries)
+	}
+	if es, err := ParseLogDelta("[LOG]"); err != nil || len(es) != 0 {
+		t.Fatalf("empty [LOG] should be valid no-change: %v %v", es, err)
+	}
+	if _, err := ParseStateDelta("[STATE]\n[28-12-2026] 今天起床后排查手机耗电问题"); err != nil {
+		t.Fatalf("valid state delta rejected: %v", err)
+	}
+	if _, err := ParseStateDelta("[STATE]\n[28-12-2026 12:00] state must not have time"); err == nil {
+		t.Fatal("state entry with time must be rejected")
+	}
+}
+
+func TestAppendOnlyLogsAndStatesSplit(t *testing.T) {
+	root := t.TempDir()
+	if err := AppendLogs(root, "C", LogRecord{Slot: "t1", Entries: []Entry{
+		{Date: "27-12-2026", Time: "10:00", Text: "ate breakfast"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendLogs(root, "C", LogRecord{Slot: "t2", Entries: []Entry{
+		{Date: "28-12-2026", Time: "09:00", Text: "woke up"},
+		{Date: "28-12-2026", Time: "10:00", Text: "checked phone"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	logs := LoadLogs(root, "C")
+	if len(logs) != 3 || logs[2].Text != "checked phone" {
+		t.Fatalf("logs = %+v", logs)
+	}
+	if got := LoadState(root, "C", 0); got != "" {
+		t.Fatalf("logs must not leak into state: %q", got)
+	}
+	if err := AppendStates(root, "C", StateRecord{Slot: "s1", Entries: []Entry{
+		{Date: "28-12-2026", Text: "早上醒来"},
+		{Date: "27-12-2026", Text: "平稳的一天"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendStates(root, "C", StateRecord{Slot: "s2", Entries: []Entry{
+		{Date: "28-12-2026", Text: "早上醒来，下午排查手机耗电"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	states := LoadStates(root, "C")
+	if len(states) != 2 || states[0].Date != "27-12-2026" || states[1].Text != "早上醒来，下午排查手机耗电" {
+		t.Fatalf("latest per-date state not folded correctly: %+v", states)
+	}
+	// Raw JSONL remains append-only (2 state records on disk, not rewritten).
+	raw, _ := os.ReadFile(statePath(root, "C"))
+	if n := strings.Count(string(raw), "\n"); n != 2 {
+		t.Fatalf("user_state.jsonl should have 2 appended records, got %d lines", n)
+	}
+	// Context windows: 3-day logs vs 7-day state.
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	if es := EntriesInWindow(root, "C", 1, now); len(es) != 2 || es[0].Date != "28-12-2026" {
+		t.Fatalf("1-day log window = %+v", es)
+	}
+	if got := StateForContext(root, "C", 7, now); !strings.Contains(got, "28-12-2026") || !strings.Contains(got, "27-12-2026") {
+		t.Fatalf("state window = %q", got)
+	}
+	if got := StateForContext(root, "C", 1, now); strings.Contains(got, "27-12-2026") {
+		t.Fatalf("old state leaked past window: %q", got)
 	}
 }

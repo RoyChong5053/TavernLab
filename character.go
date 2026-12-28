@@ -52,20 +52,45 @@ type RAGProfile struct {
 	WriteCollection string   `json:"write_collection,omitempty"` // auto-vectorize target (single); empty = no write
 }
 
-// DistillProfile is how this character distills its chat into memory. Prompt is
-// the personality-specific extractor; empty = the built-in DefaultPrompt.
+// DistillProfile is how this character distills its chat into memory. Logs
+// (L2 detailed timeline) and State (L1 concise daily summary) run on independent
+// intervals and each has its own editable prompt; empty = built-in default.
+// Interval/Prompt are legacy aliases kept for old profile files.
 type DistillProfile struct {
-	Enabled  bool   `json:"enabled"`
+	Enabled       bool   `json:"enabled"`
+	LogInterval   int    `json:"log_interval,omitempty"`
+	StateInterval int    `json:"state_interval,omitempty"`
+	LogPrompt     string `json:"log_prompt,omitempty"`
+	StatePrompt   string `json:"state_prompt,omitempty"`
+	// Legacy fields (read as fallback, mirrored on save).
 	Interval int    `json:"interval,omitempty"`
 	Prompt   string `json:"prompt,omitempty"`
 }
 
+// normalizeDistillProfile fills defaults and migrates legacy interval/prompt.
+func normalizeDistillProfile(d *DistillProfile) {
+	if d.LogInterval <= 0 {
+		if d.Interval > 0 {
+			d.LogInterval = d.Interval
+		} else {
+			d.LogInterval = 4
+		}
+	}
+	if d.StateInterval <= 0 {
+		d.StateInterval = 10
+	}
+	if d.LogPrompt == "" && d.Prompt != "" {
+		d.LogPrompt = d.Prompt
+	}
+	d.Interval = d.LogInterval
+}
+
 // DefaultProfile is what a new character starts with: no recall (clean slate),
-// no auto-vectorize target, auto-distill on with the built-in STATE/LOG memory.
+// no auto-vectorize target, auto-distill on with the built-in state/log memory.
 func DefaultProfile() CharProfile {
 	return CharProfile{
 		RAG:     RAGProfile{Collections: []string{}},
-		Distill: DistillProfile{Enabled: true, Interval: 8},
+		Distill: DistillProfile{Enabled: true, LogInterval: 4, StateInterval: 10, Interval: 4},
 	}
 }
 
@@ -82,9 +107,7 @@ func loadCharProfile(base string) (CharProfile, bool) {
 	if json.Unmarshal(b, &p) != nil {
 		return CharProfile{}, false
 	}
-	if p.Distill.Interval <= 0 {
-		p.Distill.Interval = 8
-	}
+	normalizeDistillProfile(&p.Distill)
 	return p, true
 }
 
@@ -92,9 +115,7 @@ func saveCharProfile(base string, p CharProfile) error {
 	if err := os.MkdirAll(base, 0o755); err != nil {
 		return err
 	}
-	if p.Distill.Interval <= 0 {
-		p.Distill.Interval = 8
-	}
+	normalizeDistillProfile(&p.Distill)
 	b, _ := json.MarshalIndent(p, "", "  ")
 	return os.WriteFile(profilePath(base), b, 0o644)
 }
@@ -110,10 +131,17 @@ func profileFor(root string, s settings.Settings, session string) CharProfile {
 	}
 	p := DefaultProfile()
 	p.Distill.Enabled = s.DistillEnabled
-	if s.DistillInterval > 0 {
-		p.Distill.Interval = s.DistillInterval
+	if s.DistillLogInterval > 0 {
+		p.Distill.LogInterval = s.DistillLogInterval
+	} else if s.DistillInterval > 0 {
+		p.Distill.LogInterval = s.DistillInterval
 	}
-	p.Distill.Prompt = s.DistillPrompt
+	if s.DistillStateInterval > 0 {
+		p.Distill.StateInterval = s.DistillStateInterval
+	}
+	p.Distill.LogPrompt = firstNonEmpty(s.DistillLogPrompt, s.DistillPrompt)
+	p.Distill.StatePrompt = s.DistillStatePrompt
+	normalizeDistillProfile(&p.Distill)
 	seed := s.MCPCollection
 	if m := loadCharMeta(base); m != nil {
 		if v, ok := m["mcp_collection"].(string); ok && strings.TrimSpace(v) != "" {
@@ -298,7 +326,11 @@ func renderModules(root, session, userName string, modules []engine.Module) []en
 			}
 			out[i].Content = rendered
 		case engine.KindDistilledState:
-			state := distill.LoadState(root, session, 0)
+			stateDays := s.DistillStateDays
+			if stateDays <= 0 {
+				stateDays = 7
+			}
+			state := distill.StateForContext(root, session, stateDays, now)
 			if state == "" {
 				continue // leave unresolved; engine will drop it
 			}

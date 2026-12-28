@@ -2291,7 +2291,8 @@ $('#char-file').onchange = async (e) => {
 // distiller WRITES into. Switching characters switches the whole setup, so this
 // page always shows the ACTIVE character's values — never a hidden global.
 let memAvailable = null; // cached /api/mcp/collections
-let memPromptDefault = ''; // built-in distill prompt, used to keep "untouched" = default
+let memPromptDefault = ''; // built-in log prompt, used to keep "untouched" = default
+let memStatePromptDefault = ''; // built-in state prompt
 let memRouteDefaults = {}; // built-in reranker probe sentences
 let memRouteCustom = {}; // per-collection custom overrides (settings.rag_route_probes)
 
@@ -2525,14 +2526,20 @@ async function loadMemoryProfile() {
       } else { warn.classList.add('hidden'); }
     }
     if ($('#mem-distill-enabled')) $('#mem-distill-enabled').checked = !!dist.enabled;
-    if ($('#mem-distill-interval')) $('#mem-distill-interval').value = dist.interval || 8;
-    // The prompt box always shows the prompt that will actually be sent: the
-    // character's own prompt when set, otherwise the built-in default. There is
-    // no hidden "default" state any more — clearing the box means "use default".
-    if ($('#mem-distill-prompt')) {
-      $('#mem-distill-prompt').value = dist.prompt || dist.default_prompt || '';
+    if ($('#mem-distill-log-interval')) $('#mem-distill-log-interval').value = dist.log_interval || dist.interval || 4;
+    if ($('#mem-distill-state-interval')) $('#mem-distill-state-interval').value = dist.state_interval || 10;
+    if ($('#mem-log-days')) $('#mem-log-days').value = dist.log_days || 3;
+    if ($('#mem-state-days')) $('#mem-state-days').value = dist.state_days || 7;
+    // Prompt boxes always show the prompt that will actually be sent: the
+    // character's own prompt when set, otherwise the built-in default.
+    if ($('#mem-distill-log-prompt')) {
+      $('#mem-distill-log-prompt').value = dist.log_prompt || dist.default_prompt || dist.prompt || '';
     }
-    memPromptDefault = dist.default_prompt || '';
+    memPromptDefault = dist.log_prompt_default || dist.default_prompt || '';
+    if ($('#mem-distill-state-prompt')) {
+      $('#mem-distill-state-prompt').value = dist.state_prompt || dist.state_prompt_default || '';
+    }
+    memStatePromptDefault = dist.state_prompt_default || '';
     if ($('#mem-distill-model')) {
       const want = dist.model || '';
       const sel = $('#mem-distill-model');
@@ -2543,10 +2550,11 @@ async function loadMemoryProfile() {
     }
     if ($('#mem-distill-tokens')) $('#mem-distill-tokens').value = dist.max_tokens || 8192;
     if ($('#mem-distill-meta')) {
-      const state = dist.enabled
-        ? (dist.need_turns > 0 ? `~${dist.need_turns} more user turns until auto-distill` : 'Ready')
-        : 'Auto-distill off';
-      $('#mem-distill-meta').textContent = state + ` · ${dist.days || 0} days recorded`;
+      const logState = (dist.need_log_turns ?? dist.need_turns ?? 0) > 0
+        ? `logs in ~${dist.need_log_turns ?? dist.need_turns} turns` : 'logs ready';
+      const stateState = (dist.need_state_turns ?? 0) > 0
+        ? `state in ~${dist.need_state_turns} turns` : 'state ready';
+      $('#mem-distill-meta').textContent = (dist.enabled ? `${logState} · ${stateState}` : 'Auto-distill off') + ` · ${dist.days || 0} days recorded`;
     }
     if ($('#mem-maxchars')) $('#mem-maxchars').value = dist.max_chars || 5000;
     if ($('#dmem-vec-enabled')) $('#dmem-vec-enabled').checked = !!dist.vectorize_enabled;
@@ -2576,18 +2584,31 @@ async function saveMemoryGlobal() {
 }
 
 async function saveMemoryProfile() {
-  // The prompt box always shows the effective prompt (custom, or the built-in
-  // default when the character has none). Sending the default text verbatim
-  // back as "custom" would freeze it at today's default, so an untouched box
-  // still saves as empty = "use the built-in default".
-  const promptEl = $('#mem-distill-prompt');
-  const promptVal = promptEl ? promptEl.value : '';
+  // Sending the built-in default text verbatim back as "custom" would freeze
+  // it at today's default, so an untouched box still saves as empty = default.
+  const logPromptEl = $('#mem-distill-log-prompt');
+  const logPromptVal = logPromptEl ? logPromptEl.value : '';
+  const statePromptEl = $('#mem-distill-state-prompt');
+  const statePromptVal = statePromptEl ? statePromptEl.value : '';
+  const logInt = $('#mem-distill-log-interval') ? (+$('#mem-distill-log-interval').value || 4) : 4;
+  const stateInt = $('#mem-distill-state-interval') ? (+$('#mem-distill-state-interval').value || 10) : 10;
+  const logDays = $('#mem-log-days') ? (+$('#mem-log-days').value || 3) : 3;
+  const stateDays = $('#mem-state-days') ? (+$('#mem-state-days').value || 7) : 7;
+  // Injection windows are global context settings; update them alongside the
+  // profile so the UI numbers always take effect.
+  await api('/api/settings', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ distill_log_days: logDays, distill_state_days: stateDays }),
+  });
   const body = {
     collections: selectedRecall(),
     write_collection: $('#mem-write') ? $('#mem-write').value : '',
     enabled: $('#mem-distill-enabled') ? $('#mem-distill-enabled').checked : true,
-    interval: $('#mem-distill-interval') ? (+$('#mem-distill-interval').value || 8) : 8,
-    prompt: promptVal === memPromptDefault ? '' : promptVal,
+    interval: logInt,
+    log_interval: logInt,
+    state_interval: stateInt,
+    log_prompt: logPromptVal === memPromptDefault ? '' : logPromptVal,
+    state_prompt: statePromptVal === memStatePromptDefault ? '' : statePromptVal,
   };
   const r = await api('/api/characters/' + encodeURIComponent(settings.char) + '/profile', {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -2679,14 +2700,21 @@ $('#btn-mem-route-test') && ($('#btn-mem-route-test').onclick = () => asyncActio
   }
   out.innerHTML = html;
 }));
-$('#btn-mem-distill-run') && ($('#btn-mem-distill-run').onclick = () => asyncAction($('#btn-mem-distill-run'), async () => {
-  if ($('#mem-distill-meta')) $('#mem-distill-meta').textContent = 'Distilling… (may take a while, keep this page open)';
-  const r = await api('/api/distilled/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session: settings.char }) });
-  const j = await r.json();
-  if (!j.ok) throw new Error(j.error || ('HTTP ' + r.status));
-  toast('Distilling done');
-  await loadMemoryProfile();
-}));
+function bindDistillRun(btnId, mode, label) {
+  const btn = $('#' + btnId);
+  if (!btn) return;
+  btn.onclick = () => asyncAction(btn, async () => {
+    if ($('#mem-distill-meta')) $('#mem-distill-meta').textContent = `Distilling ${mode}… (may take a while, keep this page open)`;
+    const r = await api('/api/distilled/run', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session: settings.char, mode }) });
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    toast(label + ' done');
+    await loadMemoryProfile();
+  });
+}
+bindDistillRun('btn-mem-distill-log-run', 'log', 'Distill logs');
+bindDistillRun('btn-mem-distill-state-run', 'state', 'Distill state');
 $('#btn-mem-rebuild') && ($('#btn-mem-rebuild').onclick = () => asyncAction($('#btn-mem-rebuild'), async () => {
   if (!(await uiConfirm('Rebuild the fact table from the distilled_memory rows in chat.jsonl? A distilled.md.bak backup is written first; no LLM call.'))) return;
   const r = await api('/api/distilled/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session: settings.char }) });

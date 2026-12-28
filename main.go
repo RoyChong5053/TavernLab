@@ -224,6 +224,29 @@ func (r *runtimeSettings) update(root string, patch map[string]any) settings.Set
 	}
 	if v, ok := patch["distill_interval"].(float64); ok && v > 0 {
 		r.cur.DistillInterval = int(v)
+		r.cur.DistillLogInterval = int(v)
+	}
+	if v, ok := patch["distill_log_interval"].(float64); ok && v > 0 {
+		r.cur.DistillLogInterval = int(v)
+	}
+	if v, ok := patch["distill_state_interval"].(float64); ok && v > 0 {
+		r.cur.DistillStateInterval = int(v)
+	}
+	if v, ok := patch["distill_log_days"].(float64); ok && v > 0 {
+		r.cur.DistillLogDays = int(v)
+	}
+	if v, ok := patch["distill_state_days"].(float64); ok && v > 0 {
+		r.cur.DistillStateDays = int(v)
+	}
+	if v, ok := patch["distill_state_prompt"]; ok {
+		if s, ok := v.(string); ok {
+			r.cur.DistillStatePrompt = s
+		}
+	}
+	if v, ok := patch["distill_log_prompt"]; ok {
+		if s, ok := v.(string); ok {
+			r.cur.DistillLogPrompt = s
+		}
 	}
 	if v, ok := patch["distill_max_chars"].(float64); ok && v > 0 {
 		r.cur.DistillMaxChars = int(v)
@@ -489,12 +512,16 @@ func main() {
 				"paikka_url": s.PaikkaURL, "location_stale_min": s.LocationStaleMin, "location_enabled": s.LocationEnabled,
 				"user_timezone":   s.UserTimezone,
 				"distill_enabled": s.DistillEnabled, "distill_interval": s.DistillInterval,
+				"distill_log_interval": s.DistillLogInterval, "distill_state_interval": s.DistillStateInterval,
+				"distill_log_days": s.DistillLogDays, "distill_state_days": s.DistillStateDays,
 				"distill_max_chars": s.DistillMaxChars, "distill_retain_days": s.DistillRetainDays,
 				"distill_state_max_days":  s.DistillStateMaxDays,
 				"distill_max_log_per_day": s.DistillMaxLogPerDay, "distill_max_entry_chars": s.DistillMaxEntryChars,
 				"distill_max_tokens": s.DistillMaxTokens,
 				"distill_model":      s.DistillModel,
 				"distill_prompt":     s.DistillPrompt, "distill_prompt_default": distill.DefaultPrompt,
+				"distill_log_prompt": s.DistillLogPrompt, "distill_state_prompt": s.DistillStatePrompt,
+				"distill_log_prompt_default": distill.DefaultLogPrompt, "distill_state_prompt_default": distill.DefaultStatePrompt,
 				"distill_recent_logs":          s.DistillRecentLogs,
 				"distill_vectorize_enabled":    s.DistillVectorizeEnabled,
 				"distill_vectorize_collection": s.DistillVectorizeCollection, "distill_tmp_keep": s.DistillTmpKeep,
@@ -598,32 +625,30 @@ func main() {
 		session := store.CleanSession(firstNonEmpty(r.URL.Query().Get("session"), s.CurrentChar, "main"))
 		sheet := distill.Load(cfg.DataRoot, session)
 		prof := profileFor(cfg.DataRoot, s, session)
-		prompt := prof.Distill.Prompt
-		if prompt == "" {
-			prompt = distill.DefaultPrompt
-		}
-		// Turns still needed before the next auto run (0 = ready/disabled).
-		// Lets the Memory page tell a fresh character "还需 N 轮" instead of
-		// looking broken while the threshold accumulates.
-		needTurns, freshTurns := 0, 0
-		interval := prof.Distill.Interval
-		if interval <= 0 {
-			interval = 8
-		}
+		logPrompt := distillPromptLog(prof, s)
+		statePrompt := distillPromptState(prof, s)
+		logInterval := distillLogInterval(prof)
+		stateInterval := distillStateInterval(prof)
+		needLogTurns, freshLogTurns := 0, 0
+		needStateTurns, freshStateTurns := 0, 0
 		if prof.Distill.Enabled {
 			if all, err := st.LoadAll(session); err == nil {
 				meta := distill.LoadMeta(cfg.DataRoot, session)
-				start := meta.LastIndex
+				start := meta.LogLastIndex
 				if start < 0 || start > len(all) {
 					start = 0
 				}
-				for _, m := range all[start:] {
-					if m.Role == "user" {
-						freshTurns++
-					}
+				freshLogTurns = countUserTurns(all[start:])
+				if freshLogTurns < logInterval {
+					needLogTurns = logInterval - freshLogTurns
 				}
-				if freshTurns < interval {
-					needTurns = interval - freshTurns
+				start = meta.StateLastIndex
+				if start < 0 || start > len(all) {
+					start = 0
+				}
+				freshStateTurns = countUserTurns(all[start:])
+				if freshStateTurns < stateInterval {
+					needStateTurns = stateInterval - freshStateTurns
 				}
 			}
 		}
@@ -631,18 +656,32 @@ func main() {
 		if maxTokens <= 0 {
 			maxTokens = distillMaxTokens
 		}
+		now := time.Now().In(loadTimeLocation(s.UserTimezone))
+		stateDays := s.DistillStateDays
+		if stateDays <= 0 {
+			stateDays = 7
+		}
+		logDays := s.DistillLogDays
+		if logDays <= 0 {
+			logDays = 3
+		}
 		writeJSON(w, map[string]any{
 			"session": session, "sheet": sheet, "sections": distill.Sections(cfg.DataRoot, session),
-			"meta":    distill.LoadMeta(cfg.DataRoot, session),
-			"state":   distill.LoadState(cfg.DataRoot, session, 0),
-			"days":    distill.DayCount(sheet),
-			"enabled": prof.Distill.Enabled, "interval": prof.Distill.Interval,
+			"meta":         distill.LoadMeta(cfg.DataRoot, session),
+			"state":        distill.StateForContext(cfg.DataRoot, session, stateDays, now),
+			"days":         distill.DayCount(sheet),
+			"enabled":      prof.Distill.Enabled,
+			"interval":     prof.Distill.Interval, // legacy field
+			"log_interval": logInterval, "state_interval": stateInterval,
+			"log_days": logDays, "state_days": stateDays,
 			"max_chars":       s.DistillMaxChars,
 			"max_entry_chars": s.DistillMaxEntryChars,
 			"max_tokens":      maxTokens,
 			"recent_logs":     s.DistillRecentLogs,
 			"model":           s.DistillModel,
-			"prompt":          prompt, "default_prompt": distill.DefaultPrompt,
+			"prompt":          logPrompt, "default_prompt": distill.DefaultLogPrompt,
+			"log_prompt": logPrompt, "log_prompt_default": distill.DefaultLogPrompt,
+			"state_prompt": statePrompt, "state_prompt_default": distill.DefaultStatePrompt,
 			"vectorize_enabled": s.DistillVectorizeEnabled,
 			// The auto-vectorize target is the character's SINGLE write
 			// collection; knowledge/recall collections are never written.
@@ -650,8 +689,12 @@ func main() {
 			"recall_collections":   prof.RAG.Collections,
 			"write_collection":     prof.RAG.WriteCollection,
 			"profile_source":       profileSource(cfg.DataRoot, session),
-			"need_turns":           needTurns,
-			"fresh_user_turns":     freshTurns,
+			"need_turns":           needLogTurns,
+			"fresh_user_turns":     freshLogTurns,
+			"need_log_turns":       needLogTurns,
+			"fresh_log_turns":      freshLogTurns,
+			"need_state_turns":     needStateTurns,
+			"fresh_state_turns":    freshStateTurns,
 		})
 	})
 	mux.HandleFunc("/api/distilled/run", func(w http.ResponseWriter, r *http.Request) {
@@ -661,22 +704,29 @@ func main() {
 		}
 		var in struct {
 			Session string `json:"session"`
+			Mode    string `json:"mode"` // "" | "all" | "log" | "state"
 		}
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &in)
 		s := rt.get()
 		session := store.CleanSession(firstNonEmpty(in.Session, s.CurrentChar, "main"))
-		sheet, err := runDistill(r.Context(), st, client, cfg.DataRoot, s, session, true)
+		var sheet string
+		var err error
+		switch strings.ToLower(strings.TrimSpace(in.Mode)) {
+		case "log":
+			sheet, err = runLogDistill(r.Context(), st, client, cfg.DataRoot, s, session, true)
+		case "state":
+			sheet, err = runStateDistill(r.Context(), st, client, cfg.DataRoot, s, session, true)
+		default:
+			sheet, err = runDistill(r.Context(), st, client, cfg.DataRoot, s, session, true)
+		}
 		if err != nil {
-			obs.Warn("distill failed", map[string]any{"session": session, "error": err.Error()})
+			obs.Warn("distill failed", map[string]any{"session": session, "mode": in.Mode, "error": err.Error()})
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "sheet": sheet})
 	})
-	// One-off backfill: replay every distilled_memory row in chat.jsonl and
-	// union them into the canonical record, recovering days the old parser
-	// dropped. Deterministic (no LLM); backs the record up first.
 	mux.HandleFunc("/api/distilled/rebuild", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
 			http.Error(w, "method not allowed", 405)
@@ -1502,6 +1552,10 @@ func main() {
 				Enabled         *bool     `json:"enabled"`
 				Interval        *int      `json:"interval"`
 				Prompt          *string   `json:"prompt"`
+				LogInterval     *int      `json:"log_interval"`
+				StateInterval   *int      `json:"state_interval"`
+				LogPrompt       *string   `json:"log_prompt"`
+				StatePrompt     *string   `json:"state_prompt"`
 			}
 			if err := json.Unmarshal(b, &in); err != nil {
 				http.Error(w, "bad profile json", 400)
@@ -1523,10 +1577,25 @@ func main() {
 				prof.Distill.Enabled = *in.Enabled
 			}
 			if in.Interval != nil && *in.Interval > 0 {
+				prof.Distill.LogInterval = *in.Interval
 				prof.Distill.Interval = *in.Interval
 			}
 			if in.Prompt != nil {
+				prof.Distill.LogPrompt = *in.Prompt
 				prof.Distill.Prompt = *in.Prompt
+			}
+			if in.LogInterval != nil && *in.LogInterval > 0 {
+				prof.Distill.LogInterval = *in.LogInterval
+			}
+			if in.StateInterval != nil && *in.StateInterval > 0 {
+				prof.Distill.StateInterval = *in.StateInterval
+			}
+			if in.LogPrompt != nil {
+				prof.Distill.LogPrompt = *in.LogPrompt
+				prof.Distill.Prompt = *in.LogPrompt
+			}
+			if in.StatePrompt != nil {
+				prof.Distill.StatePrompt = *in.StatePrompt
 			}
 			if err := saveCharProfile(base, prof); err != nil {
 				http.Error(w, "save failed", 500)
@@ -1595,20 +1664,18 @@ func main() {
 		s := rt.get()
 		session := store.CleanSession(firstNonEmpty(r.URL.Query().Get("session"), s.CurrentChar, "main"))
 		prof := profileFor(cfg.DataRoot, s, session)
-		interval := prof.Distill.Interval
-		if interval <= 0 {
-			interval = 8
-		}
+		logInterval := distillLogInterval(prof)
+		stateInterval := distillStateInterval(prof)
 		maxTokens := s.DistillMaxTokens
 		if maxTokens <= 0 {
 			maxTokens = distillMaxTokens
 		}
 		meta := distill.LoadMeta(cfg.DataRoot, session)
-		// Captured window: everything after the cursor, bounded exactly like a
-		// real run would bound it.
+		// Captured window: everything after the log cursor, bounded exactly
+		// like a real run would bound it.
 		freshMsgs, freshUsers := 0, 0
 		if all, err := st.LoadAll(session); err == nil {
-			start := meta.LastIndex
+			start := meta.LogLastIndex
 			if start < 0 || start > len(all) {
 				start = 0
 			}
@@ -1623,13 +1690,9 @@ func main() {
 				}
 			}
 		}
-		prompt := prof.Distill.Prompt
-		if prompt == "" {
-			prompt = distill.DefaultPrompt
-		}
+		logPrompt := distillPromptLog(prof, s)
+		statePrompt := distillPromptState(prof, s)
 		sheet := distill.Load(cfg.DataRoot, session)
-		// The ring buffer keeps the last attempts even when the run failed (meta
-		// only advances on success), so the audit shows "last attempt" truthfully.
 		recent := make([]obs.Entry, 0, 16)
 		for _, e := range obs.Recent(400) {
 			if strings.HasPrefix(e.Msg, "distill ") {
@@ -1639,19 +1702,23 @@ func main() {
 		if len(recent) > 12 {
 			recent = recent[len(recent)-12:]
 		}
-		// One file per run in data/audit, same id shape as the chat audits.
 		ids, _ := distill.ListRunAudits(cfg.DataRoot)
 		writeJSON(w, map[string]any{
-			"session": session, "enabled": prof.Distill.Enabled, "interval": interval,
+			"session": session, "enabled": prof.Distill.Enabled,
+			"interval":     logInterval, // legacy key
+			"log_interval": logInterval, "state_interval": stateInterval,
 			"model":      firstNonEmpty(s.DistillModel, defaultChatModel(s)),
 			"max_tokens": maxTokens, "max_input_msgs": distillInputMaxMsgs,
 			"max_chars": s.DistillMaxChars, "max_entry_chars": s.DistillMaxEntryChars,
 			"retain_days": s.DistillRetainDays, "state_max_days": s.DistillStateMaxDays,
+			"log_days": s.DistillLogDays, "state_days": s.DistillStateDays,
 			"max_log_per_day": s.DistillMaxLogPerDay, "recent_logs": s.DistillRecentLogs,
 			"vectorize_enabled":    s.DistillVectorizeEnabled,
 			"vectorize_collection": firstNonEmpty(writeCollection(cfg.DataRoot, s, session), "(none)"),
-			"prompt":               prompt, "default_prompt": distill.DefaultPrompt,
-			"prompt_is_default": prof.Distill.Prompt == "",
+			"prompt":               logPrompt, "default_prompt": distill.DefaultLogPrompt,
+			"log_prompt": logPrompt, "log_prompt_default": distill.DefaultLogPrompt,
+			"state_prompt": statePrompt, "state_prompt_default": distill.DefaultStatePrompt,
+			"prompt_is_default": prof.Distill.LogPrompt == "",
 			"meta":              meta,
 			"fresh_msgs":        freshMsgs, "fresh_user_turns": freshUsers,
 			"days": distill.DayCount(sheet), "sheet_chars": len([]rune(sheet)),
@@ -3379,7 +3446,14 @@ func listInputs(modules []engine.Module, rag []engine.Item, root, session string
 // entry, oldest first, with EvictRank rising with recency, so the engine drops
 // the oldest entries first.
 func distillItems(root, session string) []engine.Item {
-	entries := distill.Entries(root, session)
+	s := settings.Load(root)
+	days := s.DistillLogDays
+	if days <= 0 {
+		days = 3
+	}
+	now := time.Now().In(loadTimeLocation(s.UserTimezone))
+	entries := distill.EntriesInWindow(root, session, days, now)
+	entries = distill.ShapeLogs(entries, s.DistillMaxEntryChars, s.DistillMaxLogPerDay)
 	if len(entries) == 0 {
 		return nil
 	}
@@ -3519,32 +3593,75 @@ func loadReittiMovements(root string, limit int) []map[string]any {
 	return out
 }
 
-// maybeDistill fires a background distillation once enough fresh user turns
-// have accumulated. Never blocks the chat path.
+// distillLogInterval / distillStateInterval resolve the effective schedule.
+func distillLogInterval(prof CharProfile) int {
+	if prof.Distill.LogInterval > 0 {
+		return prof.Distill.LogInterval
+	}
+	if prof.Distill.Interval > 0 {
+		return prof.Distill.Interval
+	}
+	return 4
+}
+
+func distillStateInterval(prof CharProfile) int {
+	if prof.Distill.StateInterval > 0 {
+		return prof.Distill.StateInterval
+	}
+	return 10
+}
+
+func distillPromptLog(prof CharProfile, s settings.Settings) string {
+	return firstNonEmpty(prof.Distill.LogPrompt, distill.DefaultLogPrompt)
+}
+
+func distillPromptState(prof CharProfile, s settings.Settings) string {
+	return firstNonEmpty(prof.Distill.StatePrompt, distill.DefaultStatePrompt)
+}
+
+func countUserTurns(msgs []store.ChatMessage) int {
+	n := 0
+	for _, m := range msgs {
+		if m.Role == "user" {
+			n++
+		}
+	}
+	return n
+}
+
+func entriesText(es []distill.Entry) string {
+	lines := make([]string, 0, len(es))
+	for _, e := range es {
+		lines = append(lines, e.Line())
+	}
+	return strings.Join(lines, "\n")
+}
+
+// maybeDistill fires background distillation when either the L2 log schedule
+// or the L1 state schedule is due. Never blocks the chat path.
 func maybeDistill(st *store.Store, client *http.Client, root string, s settings.Settings, session string) {
 	prof := profileFor(root, s, session)
 	if !prof.Distill.Enabled {
 		return
 	}
-	interval := prof.Distill.Interval
-	if interval <= 0 {
-		interval = 8
-	}
+	logInterval := distillLogInterval(prof)
+	stateInterval := distillStateInterval(prof)
 	all, err := st.LoadAll(session)
 	if err != nil {
 		return
 	}
 	meta := distill.LoadMeta(root, session)
-	if meta.LastIndex > len(all) {
-		meta.LastIndex = 0
+	logStart := meta.LogLastIndex
+	if logStart < 0 || logStart > len(all) {
+		logStart = 0
 	}
-	turns := 0
-	for _, m := range all[meta.LastIndex:] {
-		if m.Role == "user" {
-			turns++
-		}
+	stateStart := meta.StateLastIndex
+	if stateStart < 0 || stateStart > len(all) {
+		stateStart = 0
 	}
-	if turns < interval {
+	logDue := countUserTurns(all[logStart:]) >= logInterval
+	stateDue := countUserTurns(all[stateStart:]) >= stateInterval
+	if !logDue && !stateDue {
 		return
 	}
 	distillMu.Lock()
@@ -3562,20 +3679,110 @@ func maybeDistill(st *store.Store, client *http.Client, root string, s settings.
 			delete(distillBusy, session)
 			distillMu.Unlock()
 		}()
-		if _, err := runDistill(context.Background(), st, client, root, s, session, false); err != nil {
-			obs.Warn("distill failed", map[string]any{"session": session, "error": err.Error()})
+		if logDue {
+			if _, err := runLogDistill(context.Background(), st, client, root, s, session, false); err != nil {
+				obs.Warn("distill log failed", map[string]any{"session": session, "error": err.Error()})
+			}
+		}
+		if stateDue {
+			if _, err := runStateDistill(context.Background(), st, client, root, s, session, false); err != nil {
+				obs.Warn("distill state failed", map[string]any{"session": session, "error": err.Error()})
+			}
 		}
 	}()
 }
 
-// runDistill performs one distillation pass and records the result.
+// runDistill is the compatibility/manual entry point: it runs the L2 log
+// extractor first, then the L1 state summariser on the refreshed log.
 func runDistill(ctx context.Context, st *store.Store, client *http.Client, root string, s settings.Settings, session string, force bool) (string, error) {
-	prof := profileFor(root, s, session)
-	interval := prof.Distill.Interval
-	if interval <= 0 {
-		interval = 8
+	if _, logErr := runLogDistill(ctx, st, client, root, s, session, force); logErr != nil {
+		return "", logErr
 	}
-	retainOpts := distillRetainOpts(s)
+	sheet, stateErr := runStateDistill(ctx, st, client, root, s, session, force)
+	if stateErr != nil {
+		// The log is already persisted; surface the state error only when
+		// there is no usable sheet to return.
+		if sheet != "" {
+			obs.Warn("distill state failed after log", map[string]any{"session": session, "error": stateErr.Error()})
+			return sheet, nil
+		}
+		return "", stateErr
+	}
+	return sheet, nil
+}
+
+// forwardDistill performs the single upstream call loop shared by log and
+// state distillation. It retries ONLY when the response was empty or truncated
+// (finish_reason=length); a non-empty response that fails strict parsing is a
+// model/format failure, and retrying the identical request just doubles the
+// upstream API requests and cost.
+func forwardDistill(client *http.Client, s settings.Settings, model string, maxTokens int, prompt, userContent string, rec *distill.RunAudit, saveAudit func(), parse func(string) ([]distill.Entry, error)) (entries []distill.Entry, raw, outcome, errMsg string) {
+	upBody, _ := json.Marshal(map[string]any{
+		"model":      model,
+		"stream":     false,
+		"max_tokens": maxTokens,
+		"messages": []map[string]any{
+			{"role": "system", "content": prompt},
+			{"role": "user", "content": userContent},
+		},
+	})
+	rec.Request = upBody
+	saveAudit()
+	for attempt := 1; attempt <= 2; attempt++ {
+		status, respBody, usage := proxy.Forward(client, s.Upstream, s.APIKey, upBody, false, nil, nil)
+		if status >= 400 {
+			rec.Outcome = "http-error"
+			rec.Error = fmt.Sprintf("HTTP %d: %s", status, excerpt(string(respBody), 200))
+			saveAudit()
+			return nil, "", rec.Outcome, fmt.Sprintf("上游 HTTP %d: %s", status, excerpt(string(respBody), 200))
+		}
+		finish := replyFinish(respBody)
+		raw = strings.TrimSpace(replyText(respBody))
+		parsed, perr := parse(raw)
+		rec.Attempts = append(rec.Attempts, distill.Attempt{
+			N: attempt, Finish: finish, Completion: usageCompletionTokens(usage),
+			ReasoningChars: replyReasoningLen(respBody),
+			Reasoning:      capRunes(replyReasoning(respBody), 30000),
+			DeltaChars:     len([]rune(raw)),
+		})
+		truncated := finish == "length"
+		if perr == nil && !truncated {
+			rec.Outcome = "ok"
+			saveAudit()
+			return parsed, raw, "", ""
+		}
+		if perr == nil && truncated {
+			perr = fmt.Errorf("truncated by max_tokens (finish_reason=length)")
+		}
+		obs.Warn("distill attempt rejected", map[string]any{
+			"session": rec.Session, "kind": rec.Kind, "model": model, "attempt": attempt,
+			"finish_reason": finish, "completion": usageCompletionTokens(usage),
+			"delta_len": len(raw), "reasoning_len": replyReasoningLen(respBody),
+			"error": perr.Error(), "excerpt": excerpt(raw, 200),
+		})
+		retryable := strings.TrimSpace(raw) == "" || truncated
+		if !retryable || attempt == 2 {
+			rec.Delta = raw
+			if strings.TrimSpace(raw) == "" {
+				rec.Outcome = "empty-delta"
+				rec.Error = "upstream returned an empty delta"
+			} else {
+				rec.Outcome = "parse-failed"
+				rec.Error = "distill output could not be parsed (keeping old records): " + perr.Error()
+			}
+			saveAudit()
+			return nil, raw, rec.Outcome, rec.Error
+		}
+		saveAudit()
+	}
+	return nil, raw, "parse-failed", "distill output could not be parsed (keeping old records)"
+}
+
+// runLogDistill performs one L2 user-log extraction pass and appends the new
+// entries to user_logs.jsonl.
+func runLogDistill(ctx context.Context, st *store.Store, client *http.Client, root string, s settings.Settings, session string, force bool) (string, error) {
+	prof := profileFor(root, s, session)
+	interval := distillLogInterval(prof)
 	maxTokens := s.DistillMaxTokens
 	if maxTokens <= 0 {
 		maxTokens = distillMaxTokens
@@ -3585,18 +3792,14 @@ func runDistill(ctx context.Context, st *store.Store, client *http.Client, root 
 		return "", err
 	}
 	meta := distill.LoadMeta(root, session)
-	if meta.LastIndex > len(all) {
-		meta.LastIndex = 0
+	if meta.LogLastIndex < 0 || meta.LogLastIndex > len(all) {
+		meta.LogLastIndex = 0
 	}
-	fresh := all[meta.LastIndex:]
-	// Bound the extractor's input: after a cursor reset a full replay could be
-	// enormous, so never send more than the last distillInputMaxMsgs messages.
+	fresh := all[meta.LogLastIndex:]
 	if len(fresh) > distillInputMaxMsgs {
 		fresh = fresh[len(fresh)-distillInputMaxMsgs:]
 	}
 	timeline := distill.FormatTimeline(session, s.UserName, fresh)
-	// A forced run re-extracts the tail even when the cursor is already at the
-	// end (e.g. only distilled_memory rows are new), so "立即蒸馏" never no-ops.
 	if timeline == "" && force && len(all) > 0 {
 		start := len(all) - interval*2
 		if start < 0 {
@@ -3611,43 +3814,19 @@ func runDistill(ctx context.Context, st *store.Store, client *http.Client, root 
 	if timeline == "" {
 		return "", fmt.Errorf("no new messages to distill")
 	}
-	// The extractor sees the current state (small), a BOUNDED tail of recent
-	// entries (continuity) and the new messages; it never receives the whole
-	// diary, so its output cannot grow with history.
-	state := distill.LoadState(root, session, 0)
 	recentLogs := distill.RecentLogEntries(root, session, s.DistillRecentLogs)
-	// Movement evidence from reitti-mcp. Strictly optional and fail-open: any
-	// failure, empty window, or disabled switch yields "" and the distillation
-	// runs exactly as it did before this feature existed.
 	movement := fetchReittiMovement(ctx, s, root, session, meta)
-	promptTpl := prof.Distill.Prompt
-	if promptTpl == "" {
-		promptTpl = distill.DefaultPrompt
-	}
-	prompt := applyMacros(promptTpl, time.Now().In(loadTimeLocation(s.UserTimezone)), firstNonEmpty(s.UserName, "user"))
+	prompt := applyMacros(distillPromptLog(prof, s), time.Now().In(loadTimeLocation(s.UserTimezone)), firstNonEmpty(s.UserName, "user"))
 	model := firstNonEmpty(s.DistillModel, defaultChatModel(s))
-	userContent := distill.BuildUser(state, recentLogs, movement, timeline)
-	upBody, _ := json.Marshal(map[string]any{
-		"model":      model,
-		"stream":     false,
-		"max_tokens": maxTokens,
-		"messages": []map[string]any{
-			{"role": "system", "content": prompt},
-			{"role": "user", "content": userContent},
-		},
-	})
-	// Persist the exact request BEFORE calling upstream: a timeout, a crash or
-	// an empty delta must still leave behind what was actually sent. The file
-	// lives in data/audit/<id>-distill.json next to the chat audits, so one
-	// rclone backup of data/audit covers everything.
+	userContent := distill.BuildLogUser(recentLogs, movement, timeline)
 	runID := time.Now().Format("20060102-150405.000")
 	started := time.Now()
 	rec := distill.RunAudit{
-		ID: runID, Time: started.Format(time.RFC3339), Session: session, Force: force,
-		Model: model, MaxTokens: maxTokens, Request: upBody,
+		ID: runID, Time: started.Format(time.RFC3339), Session: session, Kind: "log", Force: force,
+		Model: model, MaxTokens: maxTokens,
 		FreshFrom: len(all) - len(fresh), FreshTo: len(all), FreshMsgs: len(fresh),
-		StateChars: len([]rune(state)), RecentLogChars: len([]rune(recentLogs)),
-		MovementChars: len([]rune(movement)), TimelineChars: len([]rune(timeline)),
+		RecentLogChars: len([]rune(recentLogs)),
+		MovementChars:  len([]rune(movement)), TimelineChars: len([]rune(timeline)),
 	}
 	saveAudit := func() {
 		rec.ElapsedMS = time.Since(started).Milliseconds()
@@ -3655,119 +3834,129 @@ func runDistill(ctx context.Context, st *store.Store, client *http.Client, root 
 			obs.Warn("distill audit write failed", map[string]any{"session": session, "error": err.Error()})
 		}
 	}
-	saveAudit()
-	// One structured record per run so the Audit page can show exactly what was
-	// captured and sent to the extractor (prompt/model/budget/input sizes)
-	// without having to guess from the chat log afterwards.
-	obs.Info("distill start", map[string]any{
+	obs.Info("distill log start", map[string]any{
 		"session": session, "model": model, "max_tokens": maxTokens,
 		"fresh_msgs": len(fresh), "prompt_chars": len(prompt), "input_chars": len(userContent),
-		"state_chars": len(state), "recent_logs": len(recentLogs),
-		"movement": movement != "", "force": force,
+		"recent_logs": len(recentLogs), "movement": movement != "", "force": force,
 	})
-	// Even with an explicit budget a weak/free channel can still cut the turn
-	// (finish_reason=length) or drop the [STATE]/[LOG] envelope, so retry once
-	// and log finish_reason/usage/excerpt instead of failing opaque.
-	var delta, finish string
-	for attempt := 1; attempt <= 2; attempt++ {
-		status, respBody, usage := proxy.Forward(client, s.Upstream, s.APIKey, upBody, false, nil, nil)
-		if status >= 400 {
-			rec.Outcome = "http-error"
-			rec.Error = fmt.Sprintf("HTTP %d: %s", status, excerpt(string(respBody), 200))
-			saveAudit()
-			return "", fmt.Errorf("上游 HTTP %d: %s", status, excerpt(string(respBody), 200))
+	entries, raw, outcome, errMsg := forwardDistill(client, s, model, maxTokens, prompt, userContent, &rec, saveAudit, distill.ParseLogDelta)
+	if outcome != "" {
+		p := writeDistillTmp(root, s, session, fresh, len(all)-len(fresh), len(all), raw, outcome, movement, time.Now())
+		autoVectorize(root, s, session, p)
+		return "", fmt.Errorf("%s", errMsg)
+	}
+	if len(entries) > 0 {
+		if err := distill.AppendLogs(root, session, distill.LogRecord{
+			Slot: started.Format(time.RFC3339), From: len(all) - len(fresh), To: len(all), Entries: entries,
+		}); err != nil {
+			return "", err
 		}
-		finish = replyFinish(respBody)
-		delta = strings.TrimSpace(replyText(respBody))
-		rec.Attempts = append(rec.Attempts, distill.Attempt{
-			N: attempt, Finish: finish, Completion: usageCompletionTokens(usage),
-			ReasoningChars: replyReasoningLen(respBody),
-			Reasoning:      capRunes(replyReasoning(respBody), 30000),
-			DeltaChars:     len([]rune(delta)),
-		})
-		if delta != "" && finish != "length" && distill.IsValid(delta) {
-			saveAudit()
-			break
-		}
-		obs.Warn("distill attempt rejected", map[string]any{
-			"session": session, "model": model, "attempt": attempt,
-			"finish_reason": finish, "completion": usageCompletionTokens(usage),
-			"delta_len": len(delta), "reasoning_len": replyReasoningLen(respBody),
-			"excerpt": excerpt(delta, 200),
-		})
-		if attempt == 2 {
-			if delta == "" {
-				rec.Outcome = "empty-delta"
-				rec.Error = "upstream returned an empty delta"
-				saveAudit()
-				p := writeDistillTmp(root, s, session, fresh, len(all)-len(fresh), len(all), "", "empty", movement, time.Now())
-				autoVectorize(root, s, session, p)
-				return "", fmt.Errorf("upstream returned an empty delta")
-			}
-			rec.Outcome = "parse-failed"
-			rec.Error = "distill output could not be parsed (keeping old records)"
-			rec.Delta = delta
-			saveAudit()
-			p := writeDistillTmp(root, s, session, fresh, len(all)-len(fresh), len(all), delta, "parse-failed", movement, time.Now())
-			autoVectorize(root, s, session, p)
-			return "", fmt.Errorf("distill output could not be parsed (keeping old records)")
-		}
-		saveAudit()
 	}
-	if bad := distill.UnparsedDatedLines(delta); len(bad) > 0 {
-		obs.Warn("distill unparsed lines", map[string]any{"session": session, "n": len(bad), "sample": excerpt(bad[0], 120)})
-	}
-	// The LLM only extracted deltas. The app appends them and owns retention:
-	// restore anything it omitted, then trim by per-day / STATE-days / total
-	// budget caps. The LLM never deletes.
-	prev := distill.Load(root, session)
-	merged := distill.ApplyDelta(prev, delta)
-	final, rstats := distill.RetainWithStats(merged, retainOpts)
-	rec.RetainBefore = rstats.Before
-	rec.RetainAfter = rstats.After
-	rec.RetainEvicted = rstats.Evicted
-	// Fail-closed guard: if retention would drop any entry the model just
-	// extracted (e.g. the budget is still starved), refuse to overwrite the
-	// stored record and surface the problem instead of silently losing logs.
-	if missing := distill.MissingEntries(final, delta); len(missing) > 0 {
-		rec.Outcome = "retention-starved"
-		rec.Error = fmt.Sprintf("retention would drop %d fresh delta entries (keeping old record)", len(missing))
-		rec.Delta = delta
-		saveAudit()
-		obs.Warn("distill retention starved", map[string]any{
-			"session": session, "dropped": len(missing), "sample": excerpt(missing[0].Line(), 160),
-			"before": rstats.Before, "after": rstats.After, "evicted": rstats.Evicted,
-		})
-		return "", fmt.Errorf("%s", rec.Error)
-	}
-	if err := distill.Save(root, session, final); err != nil {
-		return "", err
-	}
-	rec.Outcome = "ok"
-	rec.Delta = delta
+	rec.Delta = raw
 	saveAudit()
 	meta.LastRun = time.Now().Format(time.RFC3339)
 	meta.LastIndex = len(all)
+	meta.LogLastIndex = len(all)
+	meta.LogTurns = 0
 	meta.Runs++
-	meta.UserTurns = 0
+	meta.LogRuns++
+	meta.LastLogRun = meta.LastRun
+	meta.LastLogStatus = "ok"
 	meta.LastStatus = "ok"
 	_ = distill.SaveMeta(root, session, meta)
-	// Record the record itself in the chat JSONL as its own role so the
-	// injected memory is auditable alongside the conversation.
+	final := distill.Load(root, session)
 	if msg, err := st.AppendChat(session, "distilled_memory", final); err == nil {
 		events.publish(session, msg)
 	}
-	// Auto vectorize: the audit file just written is read back verbatim and
-	// appended to the recall collection (same collection the chat reads).
-	// Thin client: failures only warn, the distillation itself already landed.
-	p := writeDistillTmp(root, s, session, fresh, len(all)-len(fresh), len(all), delta, "ok", movement, time.Now())
+	p := writeDistillTmp(root, s, session, fresh, len(all)-len(fresh), len(all), raw, "ok", movement, time.Now())
 	autoVectorize(root, s, session, p)
-	obs.Info("distill ok", map[string]any{
-		"session": session, "chars": len(final), "days": distill.DayCount(final),
-		"added": distill.DayCount(delta), "runs": meta.Runs, "model": model,
+	obs.Info("distill log ok", map[string]any{
+		"session": session, "added": len(entries), "runs": meta.LogRuns, "model": model,
 		"max_tokens": maxTokens, "fresh_msgs": len(fresh),
-		"after": rstats.After, "evicted": rstats.Evicted,
 	})
+	return final, nil
+}
+
+// runStateDistill performs one L1 state-summary pass over the clean user logs
+// and appends the updated per-day summary to user_state.jsonl.
+func runStateDistill(ctx context.Context, st *store.Store, client *http.Client, root string, s settings.Settings, session string, force bool) (string, error) {
+	prof := profileFor(root, s, session)
+	maxTokens := s.DistillMaxTokens
+	if maxTokens <= 0 {
+		maxTokens = distillMaxTokens
+	}
+	all, err := st.LoadAll(session)
+	if err != nil {
+		return "", err
+	}
+	meta := distill.LoadMeta(root, session)
+	if meta.StateLastIndex < 0 || meta.StateLastIndex > len(all) {
+		meta.StateLastIndex = 0
+	}
+	now := time.Now().In(loadTimeLocation(s.UserTimezone))
+	stateDays := s.DistillStateDays
+	if stateDays <= 0 {
+		stateDays = 7
+	}
+	recent := distill.EntriesInWindow(root, session, stateDays, now)
+	recent = distill.ShapeLogs(recent, s.DistillMaxEntryChars, s.DistillMaxLogPerDay)
+	if len(recent) > 300 {
+		recent = recent[len(recent)-300:]
+	}
+	if len(recent) == 0 {
+		return "", fmt.Errorf("no user logs to summarise yet")
+	}
+	recentLogs := entriesText(recent)
+	state := distill.StateForContext(root, session, stateDays, now)
+	prompt := applyMacros(distillPromptState(prof, s), now, firstNonEmpty(s.UserName, "user"))
+	model := firstNonEmpty(s.DistillModel, defaultChatModel(s))
+	userContent := distill.BuildStateUser(state, recentLogs)
+	runID := time.Now().Format("20060102-150405.000")
+	started := time.Now()
+	rec := distill.RunAudit{
+		ID: runID, Time: started.Format(time.RFC3339), Session: session, Kind: "state", Force: force,
+		Model: model, MaxTokens: maxTokens,
+		FreshFrom: meta.StateLastIndex, FreshTo: len(all),
+		StateChars: len([]rune(state)), RecentLogChars: len([]rune(recentLogs)),
+	}
+	saveAudit := func() {
+		rec.ElapsedMS = time.Since(started).Milliseconds()
+		if err := distill.SaveRunAudit(root, rec); err != nil {
+			obs.Warn("distill audit write failed", map[string]any{"session": session, "error": err.Error()})
+		}
+	}
+	obs.Info("distill state start", map[string]any{
+		"session": session, "model": model, "max_tokens": maxTokens,
+		"input_chars": len(userContent), "recent_logs": len(recent), "force": force,
+	})
+	entries, _, outcome, errMsg := forwardDistill(client, s, model, maxTokens, prompt, userContent, &rec, saveAudit, distill.ParseStateDelta)
+	if outcome != "" {
+		return "", fmt.Errorf("%s", errMsg)
+	}
+	if len(entries) > 0 {
+		if err := distill.AppendStates(root, session, distill.StateRecord{
+			Slot: started.Format(time.RFC3339), From: meta.StateLastIndex, To: len(all), Entries: entries,
+		}); err != nil {
+			return "", err
+		}
+	}
+	meta.LastRun = time.Now().Format(time.RFC3339)
+	meta.StateLastIndex = len(all)
+	meta.StateTurns = 0
+	meta.Runs++
+	meta.StateRuns++
+	meta.LastStateRun = meta.LastRun
+	meta.LastStateStatus = "ok"
+	meta.LastStatus = "ok"
+	_ = distill.SaveMeta(root, session, meta)
+	final := distill.Load(root, session)
+	if msg, err := st.AppendChat(session, "distilled_memory", final); err == nil {
+		events.publish(session, msg)
+	}
+	obs.Info("distill state ok", map[string]any{
+		"session": session, "updated_days": len(entries), "runs": meta.StateRuns, "model": model,
+	})
+	_ = ctx
 	return final, nil
 }
 
