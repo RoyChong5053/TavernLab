@@ -158,19 +158,15 @@
         <div class="row"><b id="mem-char-title">Current character profile</b><span id="mem-char-badges" class="membadges"></span></div>
         <div id="mem-char-warn" class="meta hidden"></div>
 
-        <b>Distilled Memory <span class="meta">module settings (pinned at top)</span></b>
+        <b>Distilled Memory <span class="meta">one run = one timestamped slot; per character</span></b>
         <div class="row">
           <label class="meta"><input type="checkbox" id="mem-distill-enabled"> Auto-distill this character</label>
-          <label>Logs every <input id="mem-distill-log-interval" type="number" min="1" value="4" style="width:56px"> user turns</label>
-          <label>State every <input id="mem-distill-state-interval" type="number" min="1" value="10" style="width:56px"> user turns</label>
+          <label>Distill every <input id="mem-distill-interval" type="number" min="1" value="4" style="width:56px"> user turns</label>
+          <label>Inject newest <input id="mem-context-slots" type="number" min="1" value="12" style="width:56px"> slots</label>
           <button id="btn-mem-profile-save" class="primary">Save profile</button>
           <span id="mem-profile-saved" class="meta"></span>
         </div>
-        <div class="row">
-          <label>Logs injected <input id="mem-log-days" type="number" min="1" value="3" style="width:56px"> days</label>
-          <label>State injected <input id="mem-state-days" type="number" min="1" value="7" style="width:56px"> days</label>
-          <span class="meta">L2 logs keep the newest N days; L1 state is a per-day summary over the newest M days</span>
-        </div>
+        <p class="meta">The newest slots are always injected up to the engine floor (module “distilled” floor, default 6 slots); extra slots up to the injected pool stay while they fit the context budget. Each slot is free-form text with timestamps inside.</p>
         <div class="row">
           <label>Distill model <select id="mem-distill-model" style="max-width:320px"><option value="">(main chat model)</option></select>
             <span class="meta">dedicated extractor model; empty = main chat model</span></label>
@@ -178,8 +174,6 @@
         <div class="row">
           <label>Reply tokens (max_tokens) <input id="mem-distill-tokens" type="number" min="1" value="8192" style="width:96px">
             <span class="meta">budget for one extraction; thinking models spend it on reasoning</span></label>
-          <label>Fact sheet char cap <input id="mem-maxchars" type="number" min="0" value="5000" style="width:96px">
-            <span class="meta">safety valve: oldest data is dropped past this</span></label>
         </div>
 
         <label>Recall collections <span class="meta">multi-select; none = no recall this turn (keep a new character clean)</span></label>
@@ -189,15 +183,11 @@
           <select id="mem-write" style="max-width:260px"><option value="">(none)</option></select>
         </label>
 
-        <label>User Logs prompt (L2; detailed timestamped events from new chat; per character, editable)
-          <textarea id="mem-distill-log-prompt" rows="8"></textarea>
-        </label>
-        <label>User State prompt (L1; concise per-day summary distilled from the clean user logs; per character, editable)
-          <textarea id="mem-distill-state-prompt" rows="8"></textarea>
+        <label>Distill prompt (one slot per run; timestamps inside; per character, empty = built-in default)
+          <textarea id="mem-distill-prompt" rows="10"></textarea>
         </label>
         <div class="row">
-          <button id="btn-mem-distill-log-run" class="primary">Distill logs now</button>
-          <button id="btn-mem-distill-state-run">Distill state now</button>
+          <button id="btn-mem-distill-run" class="primary">Distill now</button>
           <span id="mem-distill-meta" class="meta">—</span>
         </div>
       </div>
@@ -227,10 +217,8 @@
       </div>
 
       <div class="glass pad form">
-        <div class="row"><b>Character memory</b><span class="meta">One box per [TAG] section; [STATE] is always present, the rest age out by date and are re-indexed</span>
-          <button id="btn-mem-rebuild" class="meta" title="Rebuild the fact table from distilled_memory rows in chat.jsonl (no LLM call)">Backfill records</button>
-        </div>
-        <div id="mem-sections" class="memsections"><span class="meta">No memory yet — chat a few turns or press Distill now.</span></div>
+        <div class="row"><b>Distilled memory slots</b><span class="meta">Newest first. The injected window shows the slots currently sent to the model (newest N, floor protected by the engine).</span></div>
+        <div id="mem-slots" class="memsections"><span class="meta">No slots yet — chat a few turns or press Distill now.</span></div>
       </div>
 
       <details class="glass pad form" id="mem-global">
@@ -363,11 +351,11 @@
         <label>API Key <input id="set-apikey" type="password" size="30" placeholder="empty = keep current" autocomplete="new-password"></label>
         <span id="set-key-state" class="meta"></span>
         <div class="row">
-          <label>Max input tokens <input id="set-window" type="number" min="2048" max="2000000" step="1024" value="16384" style="width:96px" title="Hard ceiling on the assembled input prompt. Output is not counted or reserved."></label>
-          <label>Headroom <input id="set-headroom" type="number" min="0" max="131072" step="512" value="4096" style="width:80px" title="Safety margin below Max input: trimming targets Max input − Headroom. Larger = trims earlier and leaves more slack."></label>
-          <label>Min kept turns <input id="set-minrounds" type="number" min="1" max="50" value="4" style="width:56px" title="Minimum conversation turns kept by the sliding window"></label>
+          <label>Max input tokens <input type="number" value="16384" style="width:96px" readonly title="Fixed hard ceiling on the assembled input prompt."></label>
+          <label>Headroom <input type="number" value="4096" style="width:80px" readonly title="Fixed safety margin below Max input: trimming targets Max input − Headroom (12288)."></label>
+          <label>Min kept turns <input id="set-minrounds" type="number" min="1" max="50" value="4" style="width:56px" title="Default chat floor in turns (a chat module floor overrides it)"></label>
         </div>
-        <p class="meta">TavernLab only manages the <b>input</b>: no reply reserve, no max_tokens ceiling for chat — the model stops naturally or when the backend's KV window is full. Trimming pressure starts from <b>Max input − Headroom</b> (e.g. 32768 − 4096 = 28672). Graduated policy: over 50% of max input drops L3 elastic blocks; over 70% trims non-floor L2 items (oldest chat / weakest extra RAG hits / old diary); locked modules and protected floors always stay. Thinking is audit-only telemetry and never counts as input.</p>
+        <p class="meta">TavernLab only manages the <b>input</b>: the window is fixed at <b>16384</b> with <b>4096</b> headroom (soft trim target 12288); there is no reply reserve and no max_tokens ceiling for chat. Each module has its own <b>floor</b>: under budget pressure tiers are evicted from highest level down (L5/L6 → L4 chat → L3 RAG → L2 distilled), and every module keeps at least its floor (distilled 6 slots, RAG 3 hits, chat floor turns, web_search 500 chars). Floors may exceed the soft target and use the headroom up to the hard 16384 ceiling. L1 locked modules are never trimmed. Thinking is audit-only telemetry and never counts as input.</p>
         <label><input type="checkbox" id="set-sanitize"> Clean symbols (emoji/kaomoji/decorative) from API context — stops local-model overfitting. chat.jsonl and the chat view are untouched; the audit shows what was stripped.</label>
         <label>Reranker (expression) <input id="set-rerank" size="26" value="http://127.0.0.1:11437"></label>
         <label>Main model <select id="set-model" style="max-width:230px"></select> (shared with the App, stored server-side)</label>

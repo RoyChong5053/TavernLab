@@ -8,7 +8,7 @@ import (
 func lockedSys(sys string) []Module {
 	return []Module{
 		{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: sys},
-		{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelTrim},
+		{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelChat},
 	}
 }
 
@@ -36,7 +36,7 @@ func TestLockedOverflow(t *testing.T) {
 	res := Assemble(Input{
 		Modules: []Module{
 			{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: big},
-			{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelTrim},
+			{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelChat},
 		},
 		Cfg:   DefaultConfig(),
 		Turns: []Message{{Role: "user", Content: "hi"}},
@@ -46,31 +46,31 @@ func TestLockedOverflow(t *testing.T) {
 	}
 }
 
-func TestElasticDroppedFirst(t *testing.T) {
+func TestOtherLevelDroppedFirst(t *testing.T) {
 	defer SetTextScale(1.0)
-	elastic := strings.Repeat("新", 20000) // 20k tokens, must be dropped
+	big := strings.Repeat("新", 20000) // 20k tokens, must be dropped
 	res := Assemble(Input{
 		Modules: []Module{
 			{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: "sys"},
-			{ID: "news", Kind: KindNote, Role: "system", Order: 60, Enabled: true, Level: LevelElastic, Template: elastic},
-			{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelTrim},
+			{ID: "news", Kind: KindNote, Role: "system", Order: 60, Enabled: true, Level: LevelOther, Template: big},
+			{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelChat},
 		},
 		Cfg:   DefaultConfig(),
 		Turns: []Message{{Role: "user", Content: "hi"}},
 	})
 	for _, m := range res.Messages {
 		if strings.Contains(m.Content, "新") {
-			t.Fatal("elastic module should have been dropped")
+			t.Fatal("L5 module should have been dropped")
 		}
 	}
 	found := false
 	for _, d := range res.Dropped {
-		if strings.Contains(d, "elastic dropped") {
+		if strings.Contains(d, "news") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("want elastic dropped note, got %v", res.Dropped)
+		t.Fatalf("want dropped note for news, got %v", res.Dropped)
 	}
 }
 
@@ -98,8 +98,8 @@ func TestRAGLowestScoreEvictedFirst(t *testing.T) {
 	c := ContextConfig{MaxInput: 2600, Headroom: 0, HistoryMinTurns: 1}
 	modules := []Module{
 		{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: "sys"},
-		{ID: "rag", Kind: KindRAG, Role: "system", Order: 55, Enabled: true, Level: LevelTrim, Template: "<r>{{rag}}</r>"},
-		{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelTrim},
+		{ID: "rag", Kind: KindRAG, Role: "system", Order: 55, Enabled: true, Level: LevelRAG, Template: "<r>{{rag}}</r>"},
+		{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelChat},
 	}
 	lists := []ItemList{{BlockID: "rag", Floor: 0, FloorFromHead: true, Items: []Item{
 		{Text: "BEST" + strings.Repeat("字", 1200), EvictRank: 0.9},
@@ -146,7 +146,7 @@ func TestResolvePriorityDefaults(t *testing.T) {
 	}{
 		{Module{Kind: KindChat}, 0},
 		{Module{Kind: KindRAG}, 1},
-		{Module{Kind: KindDistilledLog}, 2},
+		{Module{Kind: KindDistilled}, 2},
 		{Module{Kind: KindChat, EvictPriority: intp(2)}, 2},
 		{Module{Kind: KindRAG, EvictPriority: intp(0)}, 0},
 	}
@@ -181,24 +181,24 @@ func TestL2PriorityBeatsRank(t *testing.T) {
 	}
 }
 
-func TestDistilledLogEvictsOldestDay(t *testing.T) {
+func TestDistilledSlotEvictsOldestSlot(t *testing.T) {
 	defer SetTextScale(1.0)
-	// The diary is a per-day list; the floor protects the newest day, so under
-	// pressure the engine drops the oldest whole day (never the newest).
+	// Slots are a newest-N list; the floor protects the newest slot, so under
+	// pressure the engine drops the oldest slot (never the newest).
 	modules := []Module{
 		{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: "sys"},
-		{ID: "distilled_log", Kind: KindDistilledLog, Role: "system", Order: 40, Enabled: true, Level: LevelTrim, Template: "<m>{{items}}</m>"},
+		{ID: "distilled", Kind: KindDistilled, Role: "system", Order: 40, Enabled: true, Level: LevelTrim, Template: "<m>{{items}}</m>"},
 	}
-	lists := []ItemList{{BlockID: "distilled_log", Floor: 1, FloorFromHead: false, Weight: 1, Items: []Item{
+	lists := []ItemList{{BlockID: "distilled", Floor: 1, FloorFromHead: false, Weight: 1, Items: []Item{
 		{Text: "OLD" + strings.Repeat("字", 600), EvictRank: 0},
 		{Text: "NEW" + strings.Repeat("字", 600), EvictRank: 1},
 	}}}
 	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{MaxInput: 1000, Headroom: 0, HistoryMinTurns: 1}, Lists: lists})
 	if strings.Contains(res.PromptText, "OLD") {
-		t.Fatal("oldest day must be evicted first")
+		t.Fatal("oldest slot must be evicted first")
 	}
 	if !strings.Contains(res.PromptText, "NEW") {
-		t.Fatal("newest day must survive the floor")
+		t.Fatal("newest slot must survive the floor")
 	}
 }
 
@@ -225,8 +225,8 @@ func TestRAGFloorKeepsBestHitsOnline(t *testing.T) {
 	// lowest-scored hit must be evicted and the best two must stay.
 	modules := []Module{
 		{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: "sys"},
-		{ID: "rag", Kind: KindRAG, Role: "system", Order: 55, Enabled: true, Level: LevelTrim, Template: "<r>{{rag}}</r>"},
-		{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelTrim},
+		{ID: "rag", Kind: KindRAG, Role: "system", Order: 55, Enabled: true, Level: LevelRAG, Template: "<r>{{rag}}</r>"},
+		{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelChat},
 	}
 	lists := []ItemList{{BlockID: "rag", Floor: 2, FloorFromHead: true, Items: []Item{
 		{Text: "TOP1" + strings.Repeat("字", 300), EvictRank: 0.9},
@@ -262,5 +262,69 @@ func TestEvictedItemRefillsLeftoverHeadroom(t *testing.T) {
 	}
 	if res.TotalTok < res.BudgetTok-50 {
 		t.Fatalf("left %d tokens unused while items were evicted (total=%d budget=%d)", res.BudgetTok-res.TotalTok, res.TotalTok, res.BudgetTok)
+	}
+}
+
+func TestTierOrderEvictsHighestLevelFirst(t *testing.T) {
+	defer SetTextScale(1.0)
+	// All modules exceed the target; L5 note is evicted first, then extra L4
+	// chat turns, then L3 rag, while L2 distilled (and the chat floor) survive.
+	modules := []Module{
+		{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: "sys"},
+		{ID: "distilled", Kind: KindDistilled, Role: "system", Order: 40, Enabled: true, Level: LevelTrim, Template: "<m>{{items}}</m>"},
+		{ID: "rag", Kind: KindRAG, Role: "system", Order: 55, Enabled: true, Level: LevelRAG, Template: "<r>{{rag}}</r>"},
+		{ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelChat},
+		{ID: "note", Kind: KindNote, Role: "system", Order: 60, Enabled: true, Level: LevelOther, Template: "<n>{{items}}</n>"},
+	}
+	lists := []ItemList{
+		{BlockID: "distilled", Items: []Item{{Text: "DIST" + strings.Repeat("字", 300), EvictRank: 0}}},
+		{BlockID: "rag", Items: []Item{{Text: "RAG" + strings.Repeat("字", 300), EvictRank: 0}}},
+		{BlockID: "note", Items: []Item{{Text: "NOTE" + strings.Repeat("字", 300), EvictRank: 0}}},
+	}
+	turns := []Message{
+		{Role: "user", Content: "OLDCHAT" + strings.Repeat("字", 300)},
+		{Role: "assistant", Content: "MIDCHAT" + strings.Repeat("字", 300)},
+		{Role: "user", Content: "NEWCHAT" + strings.Repeat("字", 300)},
+	}
+	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{MaxInput: 1200, Headroom: 0, HistoryMinTurns: 1}, Turns: turns, Lists: lists})
+	if strings.Contains(res.PromptText, "NOTE") {
+		t.Fatalf("L5 note must be evicted first: %s", res.PromptText)
+	}
+	if strings.Contains(res.PromptText, "OLDCHAT") {
+		t.Fatalf("old L4 chat turns must be evicted before L3/L2: %s", res.PromptText)
+	}
+	if strings.Contains(res.PromptText, "RAG") {
+		t.Fatalf("L3 rag must be evicted before L2: %s", res.PromptText)
+	}
+	if !strings.Contains(res.PromptText, "DIST") {
+		t.Fatalf("L2 distilled must be trimmed last: %s", res.PromptText)
+	}
+	if !strings.Contains(res.PromptText, "NEWCHAT") {
+		t.Fatalf("chat floor must protect the newest turn: %s", res.PromptText)
+	}
+}
+
+func TestFloorsUseHeadroomUpToHardLimit(t *testing.T) {
+	defer SetTextScale(1.0)
+	// The newest slot (tail) is protected by the floor. Floors may exceed the
+	// soft target (1000-500=500) and use the headroom up to the hard limit
+	// (1000), so the newest slot survives and the older extra slot is evicted.
+	modules := []Module{
+		{ID: "system", Kind: KindSystem, Role: "system", Order: 0, Enabled: true, Level: LevelLocked, Template: "sys"},
+		{ID: "distilled", Kind: KindDistilled, Role: "system", Order: 40, Enabled: true, Level: LevelTrim, Template: "<m>{{items}}</m>"},
+	}
+	lists := []ItemList{{BlockID: "distilled", Floor: 1, FloorFromHead: false, Weight: 1, Items: []Item{
+		{Text: "DROP" + strings.Repeat("字", 400), EvictRank: 0},
+		{Text: "KEEP" + strings.Repeat("字", 400), EvictRank: 1},
+	}}}
+	res := Assemble(Input{Modules: modules, Cfg: ContextConfig{MaxInput: 1000, Headroom: 500, HistoryMinTurns: 1}, Lists: lists})
+	if !strings.Contains(res.PromptText, "KEEP") {
+		t.Fatalf("floor slot must survive: %s", res.PromptText)
+	}
+	if strings.Contains(res.PromptText, "DROP") {
+		t.Fatalf("extra slot beyond floor should be evicted: %s", res.PromptText)
+	}
+	if res.Overflow {
+		t.Fatalf("floors within hard limit must not overflow (total=%d)", res.TotalTok)
 	}
 }

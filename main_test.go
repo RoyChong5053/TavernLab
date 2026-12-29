@@ -29,7 +29,7 @@ func TestNormalizeModulesInfersKind(t *testing.T) {
 	if len(out) != 1 {
 		t.Fatalf("want 1 module, got %d", len(out))
 	}
-	if out[0].Kind != engine.KindRAG || out[0].Level != engine.LevelTrim {
+	if out[0].Kind != engine.KindRAG || out[0].Level != engine.LevelRAG || out[0].Floor != 3 {
 		t.Fatalf("bad normalized module: %+v", out[0])
 	}
 	if again := normalizeModules(out); len(again) != 1 || again[0].Kind != engine.KindRAG {
@@ -40,43 +40,70 @@ func TestNormalizeModulesInfersKind(t *testing.T) {
 func TestNormalizeModulesCoercesListLevels(t *testing.T) {
 	in := []engine.Module{
 		{ID: "rag_mcp", Kind: engine.KindRAG, Role: "system", Order: 55, Enabled: true, Level: engine.LevelLocked},
-		{ID: "chat", Kind: engine.KindChat, Role: "user", Order: 100, Enabled: true, Level: engine.LevelElastic},
-		{ID: "distilled_state", Kind: engine.KindDistilledState, Role: "system", Order: 40, Enabled: true, Level: engine.LevelTrim},
+		{ID: "chat", Kind: engine.KindChat, Role: "user", Order: 100, Enabled: true, Level: engine.Level(99)},
+		{ID: "distilled_state", Kind: "distilled_state", Role: "system", Order: 40, Enabled: true, Level: engine.LevelLocked},
+		{ID: "distilled_log", Kind: "distilled_log", Role: "system", Order: 41, Enabled: true, Level: engine.LevelLocked,
+			Template: "<User State(Distilled Memory)>\n{{distilled_state}}\n</User State>"},
+		{ID: "web_search", Kind: engine.KindWebSearch, Role: "system", Order: 56, Enabled: true, Level: engine.LevelLocked},
 	}
 	out := normalizeModules(in)
-	want := map[string]engine.Level{
-		"rag_mcp":         engine.LevelTrim,
-		"chat":            engine.LevelTrim,
-		"distilled_state": engine.LevelLocked,
-	}
+	byID := map[string]engine.Module{}
 	for _, b := range out {
-		if w, ok := want[b.ID]; ok && b.Level != w {
-			t.Fatalf("%s level = %d, want %d", b.ID, b.Level, w)
+		byID[b.ID] = b
+	}
+	if _, ok := byID["distilled_state"]; ok {
+		t.Fatal("legacy distilled_state module must be dropped")
+	}
+	want := map[string]engine.Level{
+		"rag_mcp":    engine.LevelRAG,
+		"chat":       engine.LevelChat,
+		"distilled":  engine.LevelTrim,
+		"web_search": engine.LevelOther,
+	}
+	for id, lv := range want {
+		m, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing normalized module %s: %+v", id, out)
 		}
+		if m.Level != lv {
+			t.Fatalf("%s level = %d, want %d", id, m.Level, lv)
+		}
+	}
+	if byID["distilled"].Floor != 6 || byID["rag_mcp"].Floor != 3 || byID["web_search"].FloorChars != 500 {
+		t.Fatalf("default floors not applied: %+v", out)
+	}
+	if !strings.Contains(byID["distilled"].Template, "{{items}}") {
+		t.Fatalf("legacy distilled template must be migrated to {{items}}: %q", byID["distilled"].Template)
 	}
 }
 
-func TestListInputsBuildsDistilledLog(t *testing.T) {
+func TestListInputsBuildsDistilledSlots(t *testing.T) {
 	root := t.TempDir()
-	d1 := time.Now().AddDate(0, 0, -1).Format("02-01-2006")
-	d2 := time.Now().Format("02-01-2006")
-	sheet := "[USER STATE]\n[" + d2 + "] ok\n\n[LOG]\n[" + d1 + " 10:00] a\n[" + d2 + " 11:00] b"
-	if err := distill.Save(root, "阿离", sheet); err != nil {
-		t.Fatal(err)
+	for i, txt := range []string{"slot one", "slot two", "slot three"} {
+		if err := distill.AppendSlot(root, "阿离", distill.Slot{
+			Slot: time.Date(2026, 12, 30, 10+i, 0, 0, 0, time.UTC).Format(time.RFC3339),
+			From: i * 8, To: (i + 1) * 8, Text: txt,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	modules := []engine.Module{{
-		ID: "distilled_log", Kind: engine.KindDistilledLog, Role: "system", Order: 40, Enabled: true, Level: engine.LevelTrim,
+		ID: "distilled", Kind: engine.KindDistilled, Role: "system", Order: 40, Enabled: true, Level: engine.LevelTrim, Floor: 2,
 		Template: "<M>{{items}}</M>",
 	}}
-	lists := listInputs(modules, nil, root, "阿离")
+	s := settings.Settings{DistillContextSlots: 2}
+	lists := listInputs(modules, nil, root, s, "阿离")
 	if len(lists) != 1 || len(lists[0].Items) != 2 {
-		t.Fatalf("want 2 day items, got %+v", lists)
+		t.Fatalf("want 2 newest slots (context_slots=2), got %+v", lists)
 	}
-	if lists[0].Floor != 1 || lists[0].FloorFromHead {
-		t.Fatalf("diary floor must protect the newest 1 day from the tail: %+v", lists[0])
+	if lists[0].Floor != 2 || lists[0].FloorFromHead {
+		t.Fatalf("slot floor must protect the newest 2 slots from the tail: %+v", lists[0])
+	}
+	if lists[0].Items[0].Text != "slot two" || lists[0].Items[1].Text != "slot three" {
+		t.Fatalf("slots must be oldest-first newest-last: %+v", lists[0].Items)
 	}
 	if lists[0].Items[0].EvictRank >= lists[0].Items[1].EvictRank {
-		t.Fatalf("oldest day must have the lowest evict rank: %+v", lists[0].Items)
+		t.Fatalf("oldest slot must have the lowest evict rank: %+v", lists[0].Items)
 	}
 }
 
@@ -611,34 +638,48 @@ func TestParseRAGItemsFallback(t *testing.T) {
 }
 
 func TestContextConfigHasNoOutputReserve(t *testing.T) {
-	s := settings.Settings{MaxInputTokens: 32768, Headroom: 4096}
+	s := settings.Settings{HistoryMinTurns: 5}
 	cfg := ctxFromSettings(s)
-	if cfg.MaxInput != 32768 || cfg.Headroom != 4096 {
-		t.Fatalf("ctxFromSettings: %+v", cfg)
+	if cfg.MaxInput != 16384 || cfg.Headroom != 4096 {
+		t.Fatalf("max_input/headroom must be fixed 16384/4096: %+v", cfg)
 	}
-	if cfg.MaxInput-cfg.Headroom != 32768-4096 {
-		t.Fatalf("soft target must come only from max input minus headroom")
+	if cfg.HistoryMinTurns != 5 {
+		t.Fatalf("history_min_turns should flow from settings: %+v", cfg)
+	}
+	if cfg.MaxInput-cfg.Headroom != 12288 {
+		t.Fatalf("soft target must be max input minus headroom")
 	}
 }
 
-func TestForwardDistillDoesNotRetryParsedProse(t *testing.T) {
+func TestForwardDistillAcceptsFreeProse(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"（*Leer 笑了笑*）**Leer乐儿** [28-12-2026 12:55]: 好的"},"finish_reason":"stop"}]}`)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"user [2026-12-30 12:55]: 好累\nassistant [2026-12-30 12:56]: 我陪着你"},"finish_reason":"stop"}]}`)
 	}))
 	defer srv.Close()
 	s := settings.Settings{Upstream: srv.URL}
-	rec := distill.RunAudit{Session: "t", Kind: "log"}
-	_, _, outcome, _ := forwardDistill(srv.Client(), s, "auto-agent", 100, "sys", "user", &rec, func() {}, distill.ParseLogDelta)
-	if calls != 1 {
-		t.Fatalf("parse-failed prose must not be retried: calls=%d", calls)
-	}
-	if outcome != "parse-failed" || len(rec.Attempts) != 1 {
-		t.Fatalf("outcome=%q attempts=%d", outcome, len(rec.Attempts))
+	rec := distill.RunAudit{Session: "t", Kind: "slot"}
+	text, _, outcome, errMsg := forwardDistill(srv.Client(), s, "auto-agent", 100, "sys", "user", &rec, func() {})
+	if calls != 1 || outcome != "" || errMsg != "" || text == "" {
+		t.Fatalf("free-form slot output must be accepted without strict parsing: calls=%d outcome=%q err=%q text=%q", calls, outcome, errMsg, text)
 	}
 
-	// An empty response is retryable once (truncation/empty is transient).
+	// Truncated by max_tokens is retryable once, then reported as truncated.
+	calls = 0
+	trunc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}`)
+	}))
+	defer trunc.Close()
+	s.Upstream = trunc.URL
+	rec = distill.RunAudit{Session: "t", Kind: "slot"}
+	_, _, outcome, _ = forwardDistill(trunc.Client(), s, "auto-agent", 100, "sys", "user", &rec, func() {})
+	if calls != 2 || outcome != "truncated" {
+		t.Fatalf("truncated response should retry once: calls=%d outcome=%q", calls, outcome)
+	}
+
+	// An empty response is retryable once (empty is transient).
 	calls = 0
 	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -646,8 +687,8 @@ func TestForwardDistillDoesNotRetryParsedProse(t *testing.T) {
 	}))
 	defer empty.Close()
 	s.Upstream = empty.URL
-	rec = distill.RunAudit{Session: "t", Kind: "log"}
-	_, _, outcome, _ = forwardDistill(empty.Client(), s, "auto-agent", 100, "sys", "user", &rec, func() {}, distill.ParseLogDelta)
+	rec = distill.RunAudit{Session: "t", Kind: "slot"}
+	_, _, outcome, _ = forwardDistill(empty.Client(), s, "auto-agent", 100, "sys", "user", &rec, func() {})
 	if calls != 2 || outcome != "empty-delta" {
 		t.Fatalf("empty response should retry once: calls=%d outcome=%q", calls, outcome)
 	}

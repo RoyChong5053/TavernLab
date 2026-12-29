@@ -1,35 +1,26 @@
 // Package engine implements the Context Budget Engine.
 //
-// Design (2026-12-21: input-only management):
+// Design (2026-12-30: fixed input window + tiered floors):
 //   - TavernLab manages ONLY the input prompt. There is no reply reserve, no
-//     reply floor, and no max_tokens ceiling sent upstream: the model stops
-//     on its own (or when the backend's physical KV window is full).
-//   - max_input_tokens is the hard input ceiling.
-//   - headroom is a configurable safety margin below that ceiling; trimming
-//     starts from the soft target (max_input_tokens - headroom) so estimator
-//     inaccuracy / small drifts never turn into an over-window request.
-//   - Graduated pressure (initial heuristic; tune freely):
-//   - projected > 50% of max input  -> drop L3 elastic blocks first
-//   - projected > 70% of max input  -> evict non-floor L2 items down to
-//     the 70% cap (or soft target)
-//   - projected > max input         -> evict non-floor L2 toward the soft
-//     target; if protected floors alone
-//     still exceed the hard max, flag
-//     overflow for audit.
-//   - Thinking/reasoning is output-side telemetry: it is never counted as
-//     input and never evicts input blocks.
-//   - Every block carries a Level:
-//   - L1 LevelLocked  : never trimmed. If L1 alone exceeds input_budget the
-//     result is Overflow (a system error), never a silent send.
-//   - L2 LevelTrim    : evictable, kept above a floor. Chat turns and RAG hits
-//     share ONE eviction primitive (an ordered unit list + eviction rank +
-//     floor), so a future source (news cards, ...) plugs in with no new code.
-//   - L3 LevelElastic : dropped entirely before any L2 item is touched.
+//     reply floor, and no max_tokens ceiling sent upstream.
+//   - MaxInput (16384) is the fixed hard ceiling. Headroom (4096) is the fixed
+//     safety margin; the soft trim target is MaxInput - Headroom (12288).
+//   - Every trimmable module declares its own Floor: a minimum number of
+//     items (turns, slots, hits) or characters (web_search) that stays in the
+//     prompt regardless of the soft target. Floors may exceed the soft target
+//     and eat into the headroom; the hard ceiling is still MaxInput, and the
+//     result flags Overflow only when the emitted prompt exceeds MaxInput.
+//   - Levels order eviction (higher Level evicted first):
+//     L1 locked      never trimmed
+//     L2 distilled   trimmed last
+//     L3 rag         trimmed before distilled
+//     L4 chat        trimmed before RAG
+//     L5/L6 other    trimmed first
+//   - Within one level, lower EvictPriority is evicted first, then lower
+//     weighted rank. Chat is ranked by age (oldest first), RAG by score.
 //
-// Eviction is global across all L2 lists by a normalised 0..1 "staleness /
-// irrelevance" rank (0 = cut first): chat is ranked by age (oldest first),
-// RAG by reranker score (lowest first). Floors protect the newest turns and
-// the best hits.
+// Thinking/reasoning is output-side telemetry: it is never counted as input
+// and never evicts input blocks.
 package engine
 
 import (
@@ -40,14 +31,22 @@ import (
 	"github.com/RoyChong5053/TavernLab/internal/sanitize"
 )
 
+// Fixed context window: max input and headroom are not user-configurable.
+const (
+	FixedMaxInput = 16384
+	FixedHeadroom = 4096
+)
+
 // Level is the eviction tier. Zero value is treated as LevelLocked for
 // legacy block data (safest: never silently trimmed).
 type Level int
 
 const (
-	LevelLocked  Level = 1 // L1: never trimmed
-	LevelTrim    Level = 2 // L2: evictable, guarded by a floor
-	LevelElastic Level = 3 // L3: dropped entirely first
+	LevelLocked Level = 1 // L1: never trimmed
+	LevelTrim   Level = 2 // L2: distilled memory (evicted last among L2+)
+	LevelRAG    Level = 3 // L3: retrieved context
+	LevelChat   Level = 4 // L4: chat history
+	LevelOther  Level = 5 // L5: web_search and other trimmable modules
 )
 
 // Module is a single prompt unit in the IDE. Kind is the compiled-in
@@ -55,25 +54,31 @@ const (
 // rag/distilled kinds. There is no user-facing macro layer: placeholders are
 // provided per-module by the compiled catalog.
 type Module struct {
-	ID         string `json:"id"`
-	Title      string `json:"title,omitempty"`
-	Kind       string `json:"kind"` // system | time_anchor | character | distilled_state | distilled_log | rag | chat | note
-	Role       string `json:"role"` // system | user | assistant
-	Order      int    `json:"order"`
-	Enabled    bool   `json:"enabled"`
-	Level      Level  `json:"level"`
+	ID      string `json:"id"`
+	Title   string `json:"title,omitempty"`
+	Kind    string `json:"kind"` // system | time_anchor | character | distilled | rag | web_search | chat | note
+	Role    string `json:"role"` // system | user | assistant
+	Order   int    `json:"order"`
+	Enabled bool   `json:"enabled"`
+	Level   Level  `json:"level"`
+	// Floor is the minimum number of items kept regardless of budget (list
+	// modules: distilled slots, RAG hits; chat turns). 0 = kind default.
+	Floor      int    `json:"floor,omitempty"`
 	Collection string `json:"collection,omitempty"`
 	Template   string `json:"template,omitempty"`
-	// EvictPriority orders L2 modules against each other: lower is evicted
-	// first, and the whole tier is drained (down to its floor) before the
-	// next tier is touched. nil = infer from Kind so heterogeneous lists
-	// never share one 0..1 scale (the "average everyone" bug).
+	// EvictPriority orders modules inside the same Level: lower is evicted
+	// first. nil = infer from Kind so heterogeneous lists never share one
+	// 0..1 scale.
 	EvictPriority *int `json:"evict_priority,omitempty"`
 	// KeepTurns is how many turns a one-shot web_search result stays in
 	// the context, counted from the turn the search ran on. 0 = that turn
 	// only. Only meaningful for the web_search kind.
-	KeepTurns int    `json:"keep_turns,omitempty"`
-	Budget    Budget `json:"budget"`
+	KeepTurns int `json:"keep_turns,omitempty"`
+	// FloorChars is a minimum character floor for single-text trimmable
+	// modules (web_search): under pressure the block is truncated to this
+	// many characters instead of being dropped outright.
+	FloorChars int    `json:"floor_chars,omitempty"`
+	Budget     Budget `json:"budget"`
 	// Content is resolved text for this turn (after source fetch +
 	// template render). Empty means "use Template as-is" or "filled from a
 	// list source at assemble time".
@@ -87,18 +92,18 @@ type Budget struct {
 	Min int `json:"min,omitempty"`
 }
 
-// ContextConfig is the input-side budget. MaxInput is the hard input ceiling;
-// Headroom is the configurable safety margin below it (the soft target is
-// MaxInput - Headroom); HistoryMinTurns protects the newest chat turns.
+// ContextConfig is the input-side budget. MaxInput/Headroom are fixed by
+// DefaultConfig; HistoryMinTurns is the default chat floor (a chat module's
+// own Floor overrides it).
 type ContextConfig struct {
 	MaxInput        int `json:"max_input_tokens"`
 	Headroom        int `json:"headroom"`
 	HistoryMinTurns int `json:"history_min_turns"`
 }
 
-// DefaultConfig: 16k max input, 4k headroom, keep >= 4 rounds.
+// DefaultConfig: fixed 16k max input, 4k headroom, keep >= 4 turns.
 func DefaultConfig() ContextConfig {
-	return ContextConfig{MaxInput: 16384, Headroom: 4096, HistoryMinTurns: 4}
+	return ContextConfig{MaxInput: FixedMaxInput, Headroom: FixedHeadroom, HistoryMinTurns: 4}
 }
 
 // Message is an OpenAI-style chat message. ImageTokens carries the estimated
@@ -110,8 +115,8 @@ type Message struct {
 	ImageTokens int    `json:"image_tokens,omitempty"`
 }
 
-// Item is one evictable unit inside an L2 list block (a chat turn, a RAG hit,
-// a future news card...). EvictRank is a normalised 0..1 score where LOWER is
+// Item is one evictable unit inside an L2+ list block (a chat turn, a distilled
+// slot, a RAG hit...). EvictRank is a normalised 0..1 score where LOWER is
 // evicted first; it is only used for non-chat lists (chat is ranked by age).
 type Item struct {
 	Role        string  `json:"role,omitempty"`
@@ -147,7 +152,7 @@ type AssembleResult struct {
 	Messages   []Message     `json:"messages"`
 	Modules    []ModuleUsage `json:"modules"`
 	TotalTok   int           `json:"total_tokens"`
-	BudgetTok  int           `json:"budget_tokens"` // effective trim target (post-headroom / stage cap)
+	BudgetTok  int           `json:"budget_tokens"` // effective trim target (soft target = max input - headroom)
 	Window     int           `json:"window"`        // max_input_tokens (hard ceiling)
 	Headroom   int           `json:"headroom,omitempty"`
 	Overflow   bool          `json:"overflow"`
@@ -185,9 +190,9 @@ type Input struct {
 	Modules []Module
 	Cfg     ContextConfig
 	Turns   []Message  // structured chat history, oldest first (newest last)
-	Lists   []ItemList // extra L2 list sources (RAG hits, future cards)
+	Lists   []ItemList // extra evictable list sources (RAG hits, distilled slots)
 	// Sanitize, when non-nil, strips unwanted symbols (emoji/kaomoji/rare
-	// glyphs) from every chat turn and non-chat L2 item BEFORE it is counted
+	// glyphs) from every chat turn and non-chat list item BEFORE it is counted
 	// toward the budget and emitted. Cleaning happens here (the single choke
 	// point) so token estimates and the emitted payload always match.
 	Sanitize *sanitize.Engine
@@ -230,48 +235,57 @@ func isWide(r rune) bool {
 // msgOverhead approximates the per-message role/format overhead.
 const msgOverhead = 4
 
-// l2List is the runtime form of an L2 evictable list.
+// l2List is the runtime form of an evictable list (Level >= 2).
 type l2List struct {
-	id        string
-	role      string
-	order     int
-	isChat    bool
-	tmpl      string
-	items     []Item
-	orig      []string // parallel to items: pre-sanitized text (audit before/after)
-	tok       []int
-	rank      []float64
-	protected []bool
-	keep      []bool
-	weight    float64
-	priority  int
-	sumAll    int
+	id          string
+	role        string
+	order       int
+	level       Level
+	isChat      bool
+	tmpl        string
+	items       []Item
+	orig        []string // parallel to items: pre-sanitized text (audit before/after)
+	tok         []int
+	rank        []float64
+	protected   []bool
+	keep        []bool
+	weight      float64
+	priority    int
+	moduleFloor int // chat module floor in turns (0 = use cfg.HistoryMinTurns)
+	floorChars  int // single-text character floor (web_search)
+	sumAll      int
 }
 
-// resolvePriority returns the L2 eviction tier for a module (lower = evicted
-// first). An explicit EvictPriority always wins; otherwise it is inferred from
-// the kind so the default order is chat(0) -> RAG(1) -> distilled log(2):
-// recent chat is squeezed to its floor first, retrieval next, the diary last.
+// resolvePriority returns the tiebreak inside one Level (lower = evicted
+// first): chat(0) -> RAG(1) -> distilled(2).
 func resolvePriority(m Module) int {
 	if m.EvictPriority != nil {
 		return *m.EvictPriority
 	}
 	switch m.Kind {
-	case "chat":
+	case "chat", "web_search":
 		return 0
-	case "distilled_log":
-		return 2
 	case "rag":
 		return 1
+	case "distilled":
+		return 2
 	}
 	return 1
+}
+
+// effectiveLevel treats a zero/negative level as L1 locked (legacy safety).
+func effectiveLevel(l Level) Level {
+	if l <= 0 {
+		return LevelLocked
+	}
+	return l
 }
 
 // Assemble builds the final prompt.
 func Assemble(in Input) AssembleResult {
 	cfg := in.Cfg
 	if cfg.MaxInput <= 0 {
-		cfg.MaxInput = 16384
+		cfg.MaxInput = FixedMaxInput
 	}
 	if cfg.Headroom < 0 {
 		cfg.Headroom = 0
@@ -286,7 +300,7 @@ func Assemble(in Input) AssembleResult {
 	minMsgs := minTurns * 2
 
 	// Input-only budget: the hard ceiling is MaxInput, the working target
-	// leaves Headroom free. Nothing is reserved for output.
+	// leaves Headroom free. Floors may use the headroom; nothing edits output.
 	hardLimit := cfg.MaxInput
 	softTarget := hardLimit - cfg.Headroom
 	if softTarget < 1 {
@@ -295,17 +309,13 @@ func Assemble(in Input) AssembleResult {
 
 	var dropped []string
 
-	// Sanitize (when set) strips unwanted symbols from every L2 list item
-	// before its tokens are counted and it is emitted. Cleaning here keeps
-	// budget accounting and the emitted payload identical. L1/L3 blocks
-	// (system prompt, elastic web_search) are intentionally NOT touched.
+	// Sanitize (when set) strips unwanted symbols from every trimmable list
+	// item before its tokens are counted and it is emitted.
 	cleaner := in.Sanitize
-	var cleanStats = sanitize.Stats{ByCategory: map[string]int{}} // aggregates drops across every L2 item
+	var cleanStats = sanitize.Stats{ByCategory: map[string]int{}}
 
 	lockedText := map[string]string{}
 	lockedTok := map[string]int{}
-	elasticText := map[string]string{}
-	elasticTok := map[string]int{}
 	l2byID := map[string]*l2List{}
 	var l2order []string
 
@@ -325,19 +335,20 @@ func Assemble(in Input) AssembleResult {
 	}
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Order < ordered[j].Order })
 
-	// Classify modules into L1 / L2 / L3.
+	// Classify modules into L1 (locked) and trimmable lists (L2+).
 	for _, b := range ordered {
+		lvl := effectiveLevel(b.Level)
 		if b.Kind == "chat" {
 			items := make([]Item, len(in.Turns))
 			for i, t := range in.Turns {
 				items[i] = Item{Role: t.Role, Text: t.Content, ImageTokens: t.ImageTokens}
 			}
-			l2byID[b.ID] = &l2List{id: b.ID, role: b.Role, order: b.Order, isChat: true, items: items, weight: 1, priority: resolvePriority(b)}
+			l2byID[b.ID] = &l2List{id: b.ID, role: b.Role, order: b.Order, level: lvl, isChat: true, items: items, weight: 1, priority: resolvePriority(b), moduleFloor: b.Floor}
 			l2order = append(l2order, b.ID)
 			continue
 		}
 		if il, ok := listByID[b.ID]; ok {
-			l := &l2List{id: b.ID, role: b.Role, order: b.Order, tmpl: b.Template, items: il.Items, weight: il.Weight, priority: resolvePriority(b)}
+			l := &l2List{id: b.ID, role: b.Role, order: b.Order, level: lvl, tmpl: b.Template, items: il.Items, weight: il.Weight, priority: resolvePriority(b), floorChars: b.FloorChars}
 			if l.weight <= 0 {
 				l.weight = 1
 			}
@@ -372,8 +383,8 @@ func Assemble(in Input) AssembleResult {
 			continue
 		}
 		// Unresolved macro with no resolved content means no source filled it
-		// (e.g. distilled/vectra not wired). Sending the literal "{{...}}"
-		// would pollute the prompt, so drop it.
+		// (e.g. distilled/rag not wired). Sending the literal "{{...}}" would
+		// pollute the prompt, so drop it.
 		if b.Content == "" && strings.Contains(text, "{{") {
 			dropped = append(dropped, b.ID+" (unresolved)")
 			continue
@@ -381,22 +392,33 @@ func Assemble(in Input) AssembleResult {
 		if m := b.Budget.Max; m > 0 && EstimateTokens(text) > m {
 			text = truncateToTokens(text, m, keepHead(b.Kind))
 		}
-		tk := EstimateTokens(text)
-		switch b.Level {
-		case LevelElastic:
-			elasticText[b.ID] = text
-			elasticTok[b.ID] = tk
-		case LevelTrim:
-			// A fixed L2 block is a one-item evictable list.
-			l2byID[b.ID] = &l2List{id: b.ID, role: b.Role, order: b.Order, items: []Item{{Text: text}}, weight: 0.5, priority: resolvePriority(b)}
-			l2order = append(l2order, b.ID)
-		default:
+		if lvl == LevelLocked {
 			lockedText[b.ID] = text
-			lockedTok[b.ID] = tk
+			lockedTok[b.ID] = EstimateTokens(text)
+			continue
 		}
+		// A fixed trimmable block is a one-item evictable list. FloorChars
+		// gives it a guaranteed minimum text size (web_search).
+		l := &l2List{
+			id: b.ID, role: b.Role, order: b.Order, level: lvl,
+			items: []Item{{Text: text}}, weight: 0.5, priority: resolvePriority(b), floorChars: b.FloorChars,
+		}
+		l2byID[b.ID] = l
+		l2order = append(l2order, b.ID)
 	}
 
-	// Prepare L2 arrays (tokens + eviction rank + protected floor).
+	// Chat floor: module Floor (turns) overrides cfg.HistoryMinTurns.
+	chatMinMsgs := minMsgs
+	for _, id := range l2order {
+		l := l2byID[id]
+		if !l.isChat || l.moduleFloor <= 0 {
+			continue
+		}
+		chatMinMsgs = l.moduleFloor * 2
+		break
+	}
+
+	// Prepare trimmable lists (tokens + eviction rank + protected floor).
 	for _, id := range l2order {
 		l := l2byID[id]
 		n := len(l.items)
@@ -413,8 +435,8 @@ func Assemble(in Input) AssembleResult {
 			if cleaner != nil {
 				text, cs = cleaner.Clean(origText)
 				cleanStats.TotalDropped += cs.TotalDropped
-				for cat, n := range cs.ByCategory {
-					cleanStats.ByCategory[cat] += n
+				for cat, cnt := range cs.ByCategory {
+					cleanStats.ByCategory[cat] += cnt
 				}
 			}
 			// Keep the pre-sanitized text for chat turns so the audit can
@@ -433,6 +455,13 @@ func Assemble(in Input) AssembleResult {
 			l.keep[i] = true
 			l.sumAll += l.tok[i]
 		}
+		if l.floorChars > 0 && !l.isChat && n == 1 {
+			// A single-text block already at or below its char floor can
+			// never be shrunk further, so protect it up front.
+			if len([]rune(l.items[0].Text)) <= l.floorChars {
+				l.protected[0] = true
+			}
+		}
 		if l.isChat {
 			if n > 1 {
 				for i := range l.items {
@@ -441,7 +470,7 @@ func Assemble(in Input) AssembleResult {
 			} else if n == 1 {
 				l.rank[0] = 1
 			}
-			f := minMsgs
+			f := chatMinMsgs
 			if f > n {
 				f = n
 			}
@@ -450,7 +479,7 @@ func Assemble(in Input) AssembleResult {
 					l.protected[i] = true
 				}
 			}
-		} else {
+		} else if n > 1 {
 			mn, mx := math.Inf(1), math.Inf(-1)
 			for i := range l.items {
 				r := l.items[i].EvictRank
@@ -468,6 +497,8 @@ func Assemble(in Input) AssembleResult {
 					l.rank[i] = 0
 				}
 			}
+		} else {
+			l.rank[0] = 1
 		}
 	}
 
@@ -476,45 +507,30 @@ func Assemble(in Input) AssembleResult {
 	for _, id := range lockedText {
 		lockedTotal += lockedTok[id]
 	}
-	elasticTotal := 0
-	for id := range elasticText {
-		elasticTotal += elasticTok[id]
-	}
 	l2Total := 0
 	for _, id := range l2order {
 		l2Total += l2byID[id].sumAll
 	}
 
-	// Context pressure stages (tune this block if estimates turn out off).
-	// Percentages are of the hard MaxInput ceiling; the final L2 target is the
-	// tighter of the configured soft target and the triggered stage cap, so
-	// headroom stays a real setting while high pressure trims further.
-	totalProjected := lockedTotal + l2Total + elasticTotal
-	stage50 := hardLimit / 2
-	stage70 := hardLimit * 7 / 10
-	allowElastic := elasticTotal > 0 && totalProjected <= stage50 && totalProjected <= softTarget
+	// Trim target is the fixed soft target (MaxInput - Headroom). Floors are
+	// never evicted; if floors alone exceed the soft target they stay and use
+	// the headroom up to the hard MaxInput ceiling.
 	trimTarget := softTarget
-	if totalProjected > stage70 && stage70 < trimTarget {
-		trimTarget = stage70
-	}
 	l2Target := trimTarget - lockedTotal
-	if allowElastic {
-		l2Target -= elasticTotal
-	}
 	if l2Target < 0 {
 		l2Target = 0
 	}
 	overflow := lockedTotal > hardLimit
 	target := l2Target
 
-	// Evict L2 items until they fit the target. Eviction is lexicographic:
-	// lower EvictPriority first, then (within a tier) lowest weighted rank.
-	// This drains a tier down to its floor before touching the next, instead
-	// of averaging heterogeneous sources on one 0..1 scale.
+	// Evict trimmable items until they fit the target. Eviction order:
+	// highest Level first (L5/L6 -> L4 chat -> L3 RAG -> L2 distilled), then
+	// lower EvictPriority, then lower weighted rank.
 	cur := l2Total
 	for cur > target {
 		var bi *l2List
 		bii := -1
+		bestLvl := Level(-1)
 		bestP := 0
 		bestER := 0.0
 		for _, id := range l2order {
@@ -524,26 +540,48 @@ func Assemble(in Input) AssembleResult {
 					continue
 				}
 				er := l.rank[i] * l.weight
-				if bi == nil || l.priority < bestP || (l.priority == bestP && er < bestER) {
-					bi, bii, bestP, bestER = l, i, l.priority, er
+				if bi == nil || l.level > bestLvl ||
+					(l.level == bestLvl && (l.priority < bestP ||
+						(l.priority == bestP && er < bestER))) {
+					bi, bii, bestLvl, bestP, bestER = l, i, l.level, l.priority, er
 				}
 			}
 		}
 		if bi == nil {
 			break
 		}
+		// Character floor (web_search): shrink to FloorChars instead of
+		// dropping the block, then never select it again.
+		if bi.floorChars > 0 && !bi.isChat {
+			curText := bi.items[bii].Text
+			runes := []rune(curText)
+			if len(runes) > bi.floorChars {
+				newText := string(runes[:bi.floorChars]) + "…"
+				oldTok := bi.tok[bii]
+				newTok := EstimateTokens(newText)
+				if newTok >= oldTok {
+					bi.protected[bii] = true
+					continue
+				}
+				bi.items[bii].Text = newText
+				bi.tok[bii] = newTok
+				bi.sumAll -= oldTok - newTok
+				cur -= oldTok - newTok
+			}
+			bi.protected[bii] = true
+			continue
+		}
 		bi.keep[bii] = false
 		cur -= bi.tok[bii]
 	}
-	// Re-add pass: eviction is greedy and indivisible, so it can end below the
-	// target with just-evicted items that still fit the leftover headroom.
-	// Fill that room with the most valuable evicted items (higher priority
-	// tier first, then higher rank) so budget is never left unused while an
-	// item we could have kept stays dropped.
+	// Re-add pass: greedy eviction is indivisible, so fill leftover room with
+	// the most valuable evicted items (lowest Level first = most protected,
+	// then higher priority, then higher rank) so budget is not left unused.
 	if cur < target {
 		for {
 			var bi *l2List
 			bii := -1
+			bestLvl := Level(999)
 			bestP := -1
 			bestER := -1.0
 			for _, id := range l2order {
@@ -553,8 +591,10 @@ func Assemble(in Input) AssembleResult {
 						continue
 					}
 					er := l.rank[i] * l.weight
-					if bi == nil || l.priority > bestP || (l.priority == bestP && er > bestER) {
-						bi, bii, bestP, bestER = l, i, l.priority, er
+					if bi == nil || l.level < bestLvl ||
+						(l.level == bestLvl && (l.priority > bestP ||
+							(l.priority == bestP && er > bestER))) {
+						bi, bii, bestLvl, bestP, bestER = l, i, l.level, l.priority, er
 					}
 				}
 			}
@@ -565,13 +605,6 @@ func Assemble(in Input) AssembleResult {
 			cur += bi.tok[bii]
 		}
 	}
-	if cur > target {
-		overflow = true
-	}
-
-	// L3 is all-or-nothing and was already gated by the 50% pressure stage;
-	// when allowed, its tokens were subtracted from the L2 target above.
-	keepElastic := allowElastic
 
 	// Emit messages in block order.
 	var msgs []Message
@@ -579,8 +612,6 @@ func Assemble(in Input) AssembleResult {
 	var usage []ModuleUsage
 	total := 0
 
-	// Report what Sanitize stripped, so audit can show "what the model saw"
-	// with before/after samples. Only populated when cleaning is active.
 	var report *SanitizeReport
 	if cleaner != nil && cleaner.Enabled() {
 		report = &SanitizeReport{
@@ -631,7 +662,7 @@ func Assemble(in Input) AssembleResult {
 							ev++
 						}
 					}
-					usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(LevelTrim), Tokens: kept, Truncated: kept < l.sumAll, Evicted: ev})
+					usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(l.level), Tokens: kept, Truncated: kept < l.sumAll, Evicted: ev})
 				}
 				continue
 			}
@@ -646,7 +677,7 @@ func Assemble(in Input) AssembleResult {
 				tk := EstimateTokens(content)
 				msgs = append(msgs, Message{Role: b.Role, Content: content})
 				total += tk
-				usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(LevelTrim), Tokens: tk, Truncated: len(parts) < len(l.items), Evicted: len(l.items) - len(parts)})
+				usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(l.level), Tokens: tk, Truncated: len(parts) < len(l.items), Evicted: len(l.items) - len(parts)})
 				writeHeader(id, b.Order)
 				sb.WriteString(content + "\n\n")
 			} else if l.sumAll > 0 {
@@ -654,20 +685,7 @@ func Assemble(in Input) AssembleResult {
 			}
 			continue
 		}
-		// Fixed L1 / L3.
-		if b.Level == LevelElastic {
-			if !keepElastic {
-				dropped = append(dropped, id+" (elastic dropped)")
-				continue
-			}
-			text := elasticText[id]
-			msgs = append(msgs, Message{Role: b.Role, Content: text})
-			total += elasticTok[id]
-			usage = append(usage, ModuleUsage{ID: id, Role: b.Role, Order: b.Order, Level: int(LevelElastic), Tokens: elasticTok[id]})
-			writeHeader(id, b.Order)
-			sb.WriteString(text + "\n\n")
-			continue
-		}
+		// Fixed L1 (locked).
 		if text, ok := lockedText[id]; ok {
 			msgs = append(msgs, Message{Role: b.Role, Content: text})
 			total += lockedTok[id]
@@ -716,10 +734,10 @@ func renderListContent(tmpl, joined string) string {
 }
 
 // keepHead reports whether truncation should preserve the beginning
-// (RAG hits are best-first; distilled state reads top-down).
+// (RAG hits are best-first; distilled slots keep their head).
 func keepHead(kind string) bool {
 	switch kind {
-	case "rag", "distilled_state":
+	case "rag", "distilled":
 		return true
 	}
 	return false

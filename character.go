@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/RoyChong5053/TavernLab/internal/distill"
 	"github.com/RoyChong5053/TavernLab/internal/engine"
 	"github.com/RoyChong5053/TavernLab/internal/obs"
 	"github.com/RoyChong5053/TavernLab/internal/settings"
@@ -52,45 +51,32 @@ type RAGProfile struct {
 	WriteCollection string   `json:"write_collection,omitempty"` // auto-vectorize target (single); empty = no write
 }
 
-// DistillProfile is how this character distills its chat into memory. Logs
-// (L2 detailed timeline) and State (L1 concise daily summary) run on independent
-// intervals and each has its own editable prompt; empty = built-in default.
-// Interval/Prompt are legacy aliases kept for old profile files.
+// DistillProfile is how this character distills its chat into memory slots:
+// one run every Interval user turns produces one timestamped slot; the newest
+// ContextSlots slots are the injection pool; Prompt empty = built-in default.
 type DistillProfile struct {
-	Enabled       bool   `json:"enabled"`
-	LogInterval   int    `json:"log_interval,omitempty"`
-	StateInterval int    `json:"state_interval,omitempty"`
-	LogPrompt     string `json:"log_prompt,omitempty"`
-	StatePrompt   string `json:"state_prompt,omitempty"`
-	// Legacy fields (read as fallback, mirrored on save).
-	Interval int    `json:"interval,omitempty"`
-	Prompt   string `json:"prompt,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	Interval     int    `json:"interval,omitempty"`
+	ContextSlots int    `json:"context_slots,omitempty"`
+	Prompt       string `json:"prompt,omitempty"`
 }
 
-// normalizeDistillProfile fills defaults and migrates legacy interval/prompt.
+// normalizeDistillProfile fills defaults.
 func normalizeDistillProfile(d *DistillProfile) {
-	if d.LogInterval <= 0 {
-		if d.Interval > 0 {
-			d.LogInterval = d.Interval
-		} else {
-			d.LogInterval = 4
-		}
+	if d.Interval <= 0 {
+		d.Interval = 4
 	}
-	if d.StateInterval <= 0 {
-		d.StateInterval = 10
+	if d.ContextSlots <= 0 {
+		d.ContextSlots = 12
 	}
-	if d.LogPrompt == "" && d.Prompt != "" {
-		d.LogPrompt = d.Prompt
-	}
-	d.Interval = d.LogInterval
 }
 
 // DefaultProfile is what a new character starts with: no recall (clean slate),
-// no auto-vectorize target, auto-distill on with the built-in state/log memory.
+// no auto-vectorize target, auto-distill on with the built-in slot memory.
 func DefaultProfile() CharProfile {
 	return CharProfile{
 		RAG:     RAGProfile{Collections: []string{}},
-		Distill: DistillProfile{Enabled: true, LogInterval: 4, StateInterval: 10, Interval: 4},
+		Distill: DistillProfile{Enabled: true, Interval: 4, ContextSlots: 12},
 	}
 }
 
@@ -106,6 +92,30 @@ func loadCharProfile(base string) (CharProfile, bool) {
 	var p CharProfile
 	if json.Unmarshal(b, &p) != nil {
 		return CharProfile{}, false
+	}
+	// Migrate the old split STATE/LOG profile fields (log_interval / log_prompt)
+	// into the single slot model.
+	if p.Distill.Interval <= 0 || p.Distill.Prompt == "" {
+		var legacy struct {
+			Distill struct {
+				Interval    int    `json:"interval"`
+				LogInterval int    `json:"log_interval"`
+				Prompt      string `json:"prompt"`
+				LogPrompt   string `json:"log_prompt"`
+			} `json:"distill"`
+		}
+		if json.Unmarshal(b, &legacy) == nil {
+			if p.Distill.Interval <= 0 {
+				if legacy.Distill.LogInterval > 0 {
+					p.Distill.Interval = legacy.Distill.LogInterval
+				} else if legacy.Distill.Interval > 0 {
+					p.Distill.Interval = legacy.Distill.Interval
+				}
+			}
+			if p.Distill.Prompt == "" {
+				p.Distill.Prompt = firstNonEmpty(legacy.Distill.LogPrompt, legacy.Distill.Prompt)
+			}
+		}
 	}
 	normalizeDistillProfile(&p.Distill)
 	return p, true
@@ -131,16 +141,13 @@ func profileFor(root string, s settings.Settings, session string) CharProfile {
 	}
 	p := DefaultProfile()
 	p.Distill.Enabled = s.DistillEnabled
-	if s.DistillLogInterval > 0 {
-		p.Distill.LogInterval = s.DistillLogInterval
-	} else if s.DistillInterval > 0 {
-		p.Distill.LogInterval = s.DistillInterval
+	if s.DistillInterval > 0 {
+		p.Distill.Interval = s.DistillInterval
 	}
-	if s.DistillStateInterval > 0 {
-		p.Distill.StateInterval = s.DistillStateInterval
+	if s.DistillContextSlots > 0 {
+		p.Distill.ContextSlots = s.DistillContextSlots
 	}
-	p.Distill.LogPrompt = firstNonEmpty(s.DistillLogPrompt, s.DistillPrompt)
-	p.Distill.StatePrompt = s.DistillStatePrompt
+	p.Distill.Prompt = s.DistillPrompt
 	normalizeDistillProfile(&p.Distill)
 	seed := s.MCPCollection
 	if m := loadCharMeta(base); m != nil {
@@ -202,7 +209,7 @@ func isOrphanDir(base string) bool {
 	if hasCharCard(base) {
 		return false
 	}
-	for _, f := range []string{"meta.json", "distilled.md", "distilled.meta.json"} {
+	for _, f := range []string{"meta.json", "distilled.md", "distilled.meta.json", "distill_slots.jsonl", "distill_meta.json"} {
 		if _, err := os.Stat(filepath.Join(base, f)); err == nil {
 			return false
 		}
@@ -325,20 +332,6 @@ func renderModules(root, session, userName string, modules []engine.Module) []en
 				rendered = pruneAnchorLines(rendered)
 			}
 			out[i].Content = rendered
-		case engine.KindDistilledState:
-			stateDays := s.DistillStateDays
-			if stateDays <= 0 {
-				stateDays = 7
-			}
-			state := distill.StateForContext(root, session, stateDays, now)
-			if state == "" {
-				continue // leave unresolved; engine will drop it
-			}
-			if strings.Contains(rendered, "{{distilled_state}}") {
-				out[i].Content = strings.ReplaceAll(rendered, "{{distilled_state}}", state)
-			} else {
-				out[i].Content = state
-			}
 		case engine.KindWebSearch:
 			// The content is set by the caller before this call: it is the
 			// raw result of the search that ran on this turn. Empty means
@@ -351,32 +344,64 @@ func renderModules(root, session, userName string, modules []engine.Module) []en
 				out[i].Content = strings.ReplaceAll(rendered, "{{web_search}}", out[i].Content)
 			}
 		default:
-			// rag/chat/distilled_log are resolved elsewhere; keep any resolved
-			// Content the caller already set (e.g. preview overrides).
+			// rag/chat/distilled are resolved elsewhere (list inputs); keep any
+			// resolved Content the caller already set (e.g. preview overrides).
 		}
 	}
 	return out
 }
 
-// normalizeModules repairs a loaded preset: missing Kind is inferred from the
-// module id, invalid Levels are repaired, and the per-module numeric cap
-// (budget control now lives in Level + L2 eviction) is cleared. List-backed
-// kinds are forced to L2 and distilled_state to L1 so the editor never shows
-// a no-op Level.
+// normalizeModules repairs and migrates a loaded preset:
+//   - missing Kind is inferred from the module id;
+//   - legacy split memory modules are migrated: distilled_state is dropped,
+//     distilled_log becomes the single distilled (L2) module;
+//   - list-backed kinds get their canonical Level tier and default Floor
+//     (distilled L2/6 slots, rag L3/3 hits, chat L4, web_search L5/500 chars);
+//   - the obsolete per-module numeric Budget cap is cleared.
 func normalizeModules(modules []engine.Module) []engine.Module {
 	out := make([]engine.Module, 0, len(modules))
+	seen := map[string]bool{}
 	for _, m := range modules {
 		if m.Kind == "" {
 			m.Kind = inferKind(m.ID)
 		}
-		if m.Level < engine.LevelLocked || m.Level > engine.LevelElastic {
+		switch m.Kind {
+		case "distilled_state":
+			continue // split STATE/LOG memory replaced by single slot module
+		case "distilled_log":
+			m.Kind = engine.KindDistilled
+			if m.ID == "distilled_log" || m.ID == "distilled_state" {
+				m.ID = "distilled"
+			}
+			if m.Template == "" || !strings.Contains(m.Template, "{{items}}") {
+				m.Template = "<Memory>\n{{items}}\n</Memory>"
+			}
+		}
+		if seen[m.ID] {
+			continue
+		}
+		seen[m.ID] = true
+		if m.Level < engine.LevelLocked || m.Level > 6 {
 			m.Level = defaultLevel(m)
 		}
 		switch m.Kind {
-		case engine.KindChat, engine.KindRAG, engine.KindDistilledLog, engine.KindWebSearch:
+		case engine.KindDistilled:
 			m.Level = engine.LevelTrim
-		case engine.KindDistilledState:
-			m.Level = engine.LevelLocked
+			if m.Floor <= 0 {
+				m.Floor = 6
+			}
+		case engine.KindRAG:
+			m.Level = engine.LevelRAG
+			if m.Floor <= 0 {
+				m.Floor = 3
+			}
+		case engine.KindChat:
+			m.Level = engine.LevelChat
+		case engine.KindWebSearch:
+			m.Level = engine.LevelOther
+			if m.FloorChars <= 0 {
+				m.FloorChars = 500
+			}
 		}
 		m.Budget = engine.Budget{}
 		out = append(out, m)
@@ -414,8 +439,10 @@ func migrateTimeAnchorTemplates(modules []engine.Module) []engine.Module {
 // Kind existed).
 func inferKind(id string) string {
 	switch id {
-	case "system", "time_anchor", "character", "distilled_state", "distilled_log", "rag", "chat", "web_search":
+	case "system", "time_anchor", "character", "distilled", "rag", "chat", "web_search":
 		return id
+	case "distilled_state", "distilled_log":
+		return engine.KindDistilled
 	case "rag_mcp", "rag_vectra":
 		return engine.KindRAG
 	}
@@ -425,12 +452,18 @@ func inferKind(id string) string {
 // defaultLevel infers the eviction level from a module's kind.
 func defaultLevel(m engine.Module) engine.Level {
 	switch m.Kind {
-	case engine.KindChat, engine.KindRAG, engine.KindDistilledLog:
+	case engine.KindDistilled:
 		return engine.LevelTrim
-	case engine.KindDistilledState, engine.KindSystem, engine.KindTimeAnchor, engine.KindCharacter, engine.KindNote:
+	case engine.KindRAG:
+		return engine.LevelRAG
+	case engine.KindChat:
+		return engine.LevelChat
+	case engine.KindWebSearch:
+		return engine.LevelOther
+	case engine.KindSystem, engine.KindTimeAnchor, engine.KindCharacter, engine.KindNote:
 		return engine.LevelLocked
 	}
-	return engine.LevelElastic
+	return engine.LevelOther
 }
 func applyMacros(s string, now time.Time, userName string) string {
 	if s == "" {

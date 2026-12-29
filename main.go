@@ -68,16 +68,11 @@ type runtimeSettings struct {
 	cur settings.Settings
 }
 
-// ctxFromSettings builds the engine's ContextConfig. Settings are the single
-// source of truth for web + app so both clients behave identically.
+// ctxFromSettings builds the engine's ContextConfig. MaxInput and Headroom are
+// fixed (16384 / 4096) and not user-configurable; only the default chat floor
+// comes from settings.
 func ctxFromSettings(s settings.Settings) engine.ContextConfig {
 	c := engine.DefaultConfig()
-	if s.MaxInputTokens > 0 {
-		c.MaxInput = s.MaxInputTokens
-	}
-	if s.Headroom > 0 {
-		c.Headroom = s.Headroom
-	}
 	if s.HistoryMinTurns > 0 {
 		c.HistoryMinTurns = s.HistoryMinTurns
 	}
@@ -177,15 +172,8 @@ func (r *runtimeSettings) update(root string, patch map[string]any) settings.Set
 	if v, ok := patch["mcp_timeout"].(float64); ok && v > 0 {
 		r.cur.MCPTimeout = int(v)
 	}
-	if v, ok := patch["max_input_tokens"].(float64); ok && v > 0 {
-		r.cur.MaxInputTokens = int(v)
-	}
-	if v, ok := patch["context_window"].(float64); ok && v > 0 {
-		r.cur.MaxInputTokens = int(v) // legacy alias
-	}
-	if v, ok := patch["headroom"].(float64); ok && v > 0 {
-		r.cur.Headroom = int(v)
-	}
+	// max_input_tokens / headroom are fixed in the engine (16384 / 4096):
+	// patches for them are intentionally ignored.
 	if v, ok := patch["history_min_turns"].(float64); ok && v > 0 {
 		r.cur.HistoryMinTurns = int(v)
 	}
@@ -224,44 +212,11 @@ func (r *runtimeSettings) update(root string, patch map[string]any) settings.Set
 	}
 	if v, ok := patch["distill_interval"].(float64); ok && v > 0 {
 		r.cur.DistillInterval = int(v)
-		r.cur.DistillLogInterval = int(v)
+	} else if v, ok := patch["distill_log_interval"].(float64); ok && v > 0 {
+		r.cur.DistillInterval = int(v)
 	}
-	if v, ok := patch["distill_log_interval"].(float64); ok && v > 0 {
-		r.cur.DistillLogInterval = int(v)
-	}
-	if v, ok := patch["distill_state_interval"].(float64); ok && v > 0 {
-		r.cur.DistillStateInterval = int(v)
-	}
-	if v, ok := patch["distill_log_days"].(float64); ok && v > 0 {
-		r.cur.DistillLogDays = int(v)
-	}
-	if v, ok := patch["distill_state_days"].(float64); ok && v > 0 {
-		r.cur.DistillStateDays = int(v)
-	}
-	if v, ok := patch["distill_state_prompt"]; ok {
-		if s, ok := v.(string); ok {
-			r.cur.DistillStatePrompt = s
-		}
-	}
-	if v, ok := patch["distill_log_prompt"]; ok {
-		if s, ok := v.(string); ok {
-			r.cur.DistillLogPrompt = s
-		}
-	}
-	if v, ok := patch["distill_max_chars"].(float64); ok && v > 0 {
-		r.cur.DistillMaxChars = int(v)
-	}
-	if v, ok := patch["distill_retain_days"].(float64); ok && v > 0 {
-		r.cur.DistillRetainDays = int(v)
-	}
-	if v, ok := patch["distill_state_max_days"].(float64); ok && v > 0 {
-		r.cur.DistillStateMaxDays = int(v)
-	}
-	if v, ok := patch["distill_max_log_per_day"].(float64); ok && v > 0 {
-		r.cur.DistillMaxLogPerDay = int(v)
-	}
-	if v, ok := patch["distill_max_entry_chars"].(float64); ok && v > 0 {
-		r.cur.DistillMaxEntryChars = int(v)
+	if v, ok := patch["distill_context_slots"].(float64); ok && v > 0 {
+		r.cur.DistillContextSlots = int(v)
 	}
 	if v, ok := patch["distill_max_tokens"].(float64); ok && v > 0 {
 		r.cur.DistillMaxTokens = int(v)
@@ -279,11 +234,6 @@ func (r *runtimeSettings) update(root string, patch map[string]any) settings.Set
 	if v, ok := patch["distill_prompt"]; ok {
 		if s, ok := v.(string); ok {
 			r.cur.DistillPrompt = s
-		}
-	}
-	if v, ok := patch["distill_recent_logs"]; ok {
-		if f, ok := v.(float64); ok && f >= 0 {
-			r.cur.DistillRecentLogs = int(f)
 		}
 	}
 	if v, ok := patch["distill_vectorize_enabled"].(bool); ok {
@@ -506,23 +456,15 @@ func main() {
 				"effective_mcp_collection": firstNonEmpty(recallCSV(cfg.DataRoot, s, s.CurrentChar), "(none)"),
 				"collection_source":        profileSource(cfg.DataRoot, s.CurrentChar),
 				"mcp_enabled":              s.MCPEnabled, "mcp_timeout": s.MCPTimeout,
-				"max_input_tokens": s.MaxInputTokens, "headroom": s.Headroom, "history_min_turns": s.HistoryMinTurns,
+				"max_input_tokens": engine.FixedMaxInput, "headroom": engine.FixedHeadroom, "history_min_turns": s.HistoryMinTurns,
 				"current_char": s.CurrentChar, "user_name": s.UserName,
 				"ntfy_url": s.NtfyURL, "ntfy_topic": s.NtfyTopic,
 				"paikka_url": s.PaikkaURL, "location_stale_min": s.LocationStaleMin, "location_enabled": s.LocationEnabled,
 				"user_timezone":   s.UserTimezone,
 				"distill_enabled": s.DistillEnabled, "distill_interval": s.DistillInterval,
-				"distill_log_interval": s.DistillLogInterval, "distill_state_interval": s.DistillStateInterval,
-				"distill_log_days": s.DistillLogDays, "distill_state_days": s.DistillStateDays,
-				"distill_max_chars": s.DistillMaxChars, "distill_retain_days": s.DistillRetainDays,
-				"distill_state_max_days":  s.DistillStateMaxDays,
-				"distill_max_log_per_day": s.DistillMaxLogPerDay, "distill_max_entry_chars": s.DistillMaxEntryChars,
-				"distill_max_tokens": s.DistillMaxTokens,
-				"distill_model":      s.DistillModel,
-				"distill_prompt":     s.DistillPrompt, "distill_prompt_default": distill.DefaultPrompt,
-				"distill_log_prompt": s.DistillLogPrompt, "distill_state_prompt": s.DistillStatePrompt,
-				"distill_log_prompt_default": distill.DefaultLogPrompt, "distill_state_prompt_default": distill.DefaultStatePrompt,
-				"distill_recent_logs":          s.DistillRecentLogs,
+				"distill_context_slots": s.DistillContextSlots, "distill_max_tokens": s.DistillMaxTokens,
+				"distill_model":  s.DistillModel,
+				"distill_prompt": s.DistillPrompt, "distill_prompt_default": distill.DefaultPrompt,
 				"distill_vectorize_enabled":    s.DistillVectorizeEnabled,
 				"distill_vectorize_collection": s.DistillVectorizeCollection, "distill_tmp_keep": s.DistillTmpKeep,
 				"chat_model": s.ChatModel, "chat_model_default": "auto-chat",
@@ -619,82 +561,49 @@ func main() {
 		writeJSON(w, modelCheck.snapshot())
 	})
 
-	// Distilled Memory: current fact sheet + run-now trigger.
+	// Distilled Memory: slot list + profile summary + run-now trigger.
 	mux.HandleFunc("/api/distilled", func(w http.ResponseWriter, r *http.Request) {
 		s := rt.get()
 		session := store.CleanSession(firstNonEmpty(r.URL.Query().Get("session"), s.CurrentChar, "main"))
-		sheet := distill.Load(cfg.DataRoot, session)
 		prof := profileFor(cfg.DataRoot, s, session)
-		logPrompt := distillPromptLog(prof, s)
-		statePrompt := distillPromptState(prof, s)
-		logInterval := distillLogInterval(prof)
-		stateInterval := distillStateInterval(prof)
-		needLogTurns, freshLogTurns := 0, 0
-		needStateTurns, freshStateTurns := 0, 0
-		if prof.Distill.Enabled {
-			if all, err := st.LoadAll(session); err == nil {
-				meta := distill.LoadMeta(cfg.DataRoot, session)
-				start := meta.LogLastIndex
-				if start < 0 || start > len(all) {
-					start = 0
-				}
-				freshLogTurns = countUserTurns(all[start:])
-				if freshLogTurns < logInterval {
-					needLogTurns = logInterval - freshLogTurns
-				}
-				start = meta.StateLastIndex
-				if start < 0 || start > len(all) {
-					start = 0
-				}
-				freshStateTurns = countUserTurns(all[start:])
-				if freshStateTurns < stateInterval {
-					needStateTurns = stateInterval - freshStateTurns
-				}
-			}
-		}
+		interval := distillInterval(prof)
 		maxTokens := s.DistillMaxTokens
 		if maxTokens <= 0 {
 			maxTokens = distillMaxTokens
 		}
-		now := time.Now().In(loadTimeLocation(s.UserTimezone))
-		stateDays := s.DistillStateDays
-		if stateDays <= 0 {
-			stateDays = 7
+		meta := distill.LoadMeta(cfg.DataRoot, session)
+		allSlots := distill.ListSlots(cfg.DataRoot, session)
+		uiSlots := allSlots
+		if len(uiSlots) > 200 {
+			uiSlots = uiSlots[len(uiSlots)-200:]
 		}
-		logDays := s.DistillLogDays
-		if logDays <= 0 {
-			logDays = 3
+		freshTurns, needTurns := 0, 0
+		if all, err := st.LoadAll(session); err == nil {
+			start := meta.LastIndex
+			if !meta.Initialized {
+				start = len(all)
+			}
+			if start < 0 || start > len(all) {
+				start = 0
+			}
+			freshTurns = countUserTurns(all[start:])
+			if freshTurns < interval {
+				needTurns = interval - freshTurns
+			}
 		}
 		writeJSON(w, map[string]any{
-			"session": session, "sheet": sheet, "sections": distill.Sections(cfg.DataRoot, session),
-			"meta":         distill.LoadMeta(cfg.DataRoot, session),
-			"state":        distill.StateForContext(cfg.DataRoot, session, stateDays, now),
-			"days":         distill.DayCount(sheet),
-			"enabled":      prof.Distill.Enabled,
-			"interval":     prof.Distill.Interval, // legacy field
-			"log_interval": logInterval, "state_interval": stateInterval,
-			"log_days": logDays, "state_days": stateDays,
-			"max_chars":       s.DistillMaxChars,
-			"max_entry_chars": s.DistillMaxEntryChars,
-			"max_tokens":      maxTokens,
-			"recent_logs":     s.DistillRecentLogs,
-			"model":           s.DistillModel,
-			"prompt":          logPrompt, "default_prompt": distill.DefaultLogPrompt,
-			"log_prompt": logPrompt, "log_prompt_default": distill.DefaultLogPrompt,
-			"state_prompt": statePrompt, "state_prompt_default": distill.DefaultStatePrompt,
-			"vectorize_enabled": s.DistillVectorizeEnabled,
-			// The auto-vectorize target is the character's SINGLE write
-			// collection; knowledge/recall collections are never written.
+			"session": session, "slots": uiSlots, "slot_count": len(allSlots),
+			"meta":    meta,
+			"enabled": prof.Distill.Enabled, "interval": interval,
+			"context_slots": prof.Distill.ContextSlots,
+			"max_tokens":    maxTokens, "model": s.DistillModel,
+			"prompt": distillPrompt(prof, s), "default_prompt": distill.DefaultPrompt,
+			"prompt_is_default":    prof.Distill.Prompt == "" && s.DistillPrompt == "",
+			"vectorize_enabled":    s.DistillVectorizeEnabled,
 			"vectorize_collection": firstNonEmpty(writeCollection(cfg.DataRoot, s, session), "(none)"),
-			"recall_collections":   prof.RAG.Collections,
-			"write_collection":     prof.RAG.WriteCollection,
-			"profile_source":       profileSource(cfg.DataRoot, session),
-			"need_turns":           needLogTurns,
-			"fresh_user_turns":     freshLogTurns,
-			"need_log_turns":       needLogTurns,
-			"fresh_log_turns":      freshLogTurns,
-			"need_state_turns":     needStateTurns,
-			"fresh_state_turns":    freshStateTurns,
+			"recall_collections":   prof.RAG.Collections, "write_collection": prof.RAG.WriteCollection,
+			"profile_source": profileSource(cfg.DataRoot, session),
+			"need_turns":     needTurns, "fresh_user_turns": freshTurns,
 		})
 	})
 	mux.HandleFunc("/api/distilled/run", func(w http.ResponseWriter, r *http.Request) {
@@ -704,102 +613,18 @@ func main() {
 		}
 		var in struct {
 			Session string `json:"session"`
-			Mode    string `json:"mode"` // "" | "all" | "log" | "state"
 		}
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &in)
 		s := rt.get()
 		session := store.CleanSession(firstNonEmpty(in.Session, s.CurrentChar, "main"))
-		var sheet string
-		var err error
-		switch strings.ToLower(strings.TrimSpace(in.Mode)) {
-		case "log":
-			sheet, err = runLogDistill(r.Context(), st, client, cfg.DataRoot, s, session, true)
-		case "state":
-			sheet, err = runStateDistill(r.Context(), st, client, cfg.DataRoot, s, session, true)
-		default:
-			sheet, err = runDistill(r.Context(), st, client, cfg.DataRoot, s, session, true)
-		}
+		slot, err := runSlotDistill(r.Context(), st, client, cfg.DataRoot, s, session, true)
 		if err != nil {
-			obs.Warn("distill failed", map[string]any{"session": session, "mode": in.Mode, "error": err.Error()})
+			obs.Warn("distill failed", map[string]any{"session": session, "error": err.Error()})
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "sheet": sheet})
-	})
-	mux.HandleFunc("/api/distilled/rebuild", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" {
-			http.Error(w, "method not allowed", 405)
-			return
-		}
-		var in struct {
-			Session string `json:"session"`
-		}
-		b, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(b, &in)
-		s := rt.get()
-		session := store.CleanSession(firstNonEmpty(in.Session, s.CurrentChar, "main"))
-		all, err := st.LoadAll(session)
-		if err != nil {
-			http.Error(w, "load chat failed: "+err.Error(), 500)
-			return
-		}
-		var sheets []string
-		for _, m := range all {
-			if m.Role == "distilled_memory" && strings.TrimSpace(m.Text) != "" {
-				sheets = append(sheets, m.Text)
-			}
-		}
-		if len(sheets) == 0 {
-			writeJSON(w, map[string]any{"ok": false, "error": "no distilled_memory records to backfill"})
-			return
-		}
-		// Also replay accepted audit deltas: a delta's LOG lines were evicted
-		// by the old STATE-starved budget and never made it into the stored
-		// snapshots, but data/audit/<id>-distill.json still holds them.
-		ids, _ := distill.ListRunAudits(cfg.DataRoot)
-		type timedSheet struct {
-			time  string
-			sheet string
-		}
-		var timed []timedSheet
-		for _, m := range all {
-			if m.Role == "distilled_memory" && strings.TrimSpace(m.Text) != "" {
-				timed = append(timed, timedSheet{m.Time, m.Text})
-			}
-		}
-		auditCount := 0
-		for _, id := range ids {
-			a, err := distill.LoadRunAudit(cfg.DataRoot, id)
-			if err != nil || a.Outcome != "ok" || strings.TrimSpace(a.Delta) == "" {
-				continue
-			}
-			if a.Session != "" && store.CleanSession(a.Session) != session {
-				continue
-			}
-			timed = append(timed, timedSheet{a.Time, a.Delta})
-			auditCount++
-		}
-		if len(sheets) == 0 && auditCount == 0 {
-			writeJSON(w, map[string]any{"ok": false, "error": "no distilled_memory records to backfill"})
-			return
-		}
-		sort.SliceStable(timed, func(i, j int) bool { return timed[i].time < timed[j].time })
-		merged := make([]string, 0, len(timed))
-		for _, t := range timed {
-			merged = append(merged, t.sheet)
-		}
-		base := filepath.Join(cfg.DataRoot, "characters", store.CleanSession(session))
-		if cur := distill.Load(cfg.DataRoot, session); cur != "" {
-			_ = os.WriteFile(filepath.Join(base, "distilled.md.bak"), []byte(cur+"\n"), 0o644)
-		}
-		final, rstats := distill.RetainWithStats(distill.Rebuild(merged), distillRetainOpts(s))
-		if err := distill.Save(cfg.DataRoot, session, final); err != nil {
-			http.Error(w, "save failed: "+err.Error(), 500)
-			return
-		}
-		obs.Info("distill rebuild", map[string]any{"session": session, "sheets": len(timed), "audits": auditCount, "days": distill.DayCount(final), "chars": len(final), "after": rstats.After, "evicted": rstats.Evicted})
-		writeJSON(w, map[string]any{"ok": true, "sheets": len(timed), "audits": auditCount, "days": distill.DayCount(final), "sections": rstats.After, "evicted": rstats.Evicted, "sheet": final})
+		writeJSON(w, map[string]any{"ok": true, "slot": slot})
 	})
 
 	// Memory routing probe: POST {"query":"...","session":"..."} -> reranker
@@ -942,7 +767,7 @@ func main() {
 			// failure visible in the preview's memory block.
 			memInfo["error"] = memErr.Error()
 		}
-		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctx, Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(rt.get())})
+		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctx, Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, rt.get(), session), Sanitize: sanitizeEngine(rt.get())})
 		out := map[string]any{
 			"messages": res.Messages, "modules": res.Modules, "total_tokens": res.TotalTok,
 			"budget_tokens": res.BudgetTok, "window": res.Window, "headroom": res.Headroom, "overflow": res.Overflow,
@@ -1072,7 +897,7 @@ func main() {
 			writeMemoryError(w, memErr)
 			return
 		}
-		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctx, Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(s)})
+		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctx, Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, s, session), Sanitize: sanitizeEngine(s)})
 
 		// Build upstream body from assembled messages (attach fresh images).
 		upMsgs := buildUpMessages(res.Messages, upImages)
@@ -1551,11 +1376,11 @@ func main() {
 				WriteCollection *string   `json:"write_collection"`
 				Enabled         *bool     `json:"enabled"`
 				Interval        *int      `json:"interval"`
+				ContextSlots    *int      `json:"context_slots"`
 				Prompt          *string   `json:"prompt"`
-				LogInterval     *int      `json:"log_interval"`
-				StateInterval   *int      `json:"state_interval"`
-				LogPrompt       *string   `json:"log_prompt"`
-				StatePrompt     *string   `json:"state_prompt"`
+				// Legacy aliases from the split STATE/LOG model.
+				LogInterval *int    `json:"log_interval"`
+				LogPrompt   *string `json:"log_prompt"`
 			}
 			if err := json.Unmarshal(b, &in); err != nil {
 				http.Error(w, "bad profile json", 400)
@@ -1577,25 +1402,17 @@ func main() {
 				prof.Distill.Enabled = *in.Enabled
 			}
 			if in.Interval != nil && *in.Interval > 0 {
-				prof.Distill.LogInterval = *in.Interval
 				prof.Distill.Interval = *in.Interval
+			} else if in.LogInterval != nil && *in.LogInterval > 0 {
+				prof.Distill.Interval = *in.LogInterval
+			}
+			if in.ContextSlots != nil && *in.ContextSlots > 0 {
+				prof.Distill.ContextSlots = *in.ContextSlots
 			}
 			if in.Prompt != nil {
-				prof.Distill.LogPrompt = *in.Prompt
 				prof.Distill.Prompt = *in.Prompt
-			}
-			if in.LogInterval != nil && *in.LogInterval > 0 {
-				prof.Distill.LogInterval = *in.LogInterval
-			}
-			if in.StateInterval != nil && *in.StateInterval > 0 {
-				prof.Distill.StateInterval = *in.StateInterval
-			}
-			if in.LogPrompt != nil {
-				prof.Distill.LogPrompt = *in.LogPrompt
+			} else if in.LogPrompt != nil {
 				prof.Distill.Prompt = *in.LogPrompt
-			}
-			if in.StatePrompt != nil {
-				prof.Distill.StatePrompt = *in.StatePrompt
 			}
 			if err := saveCharProfile(base, prof); err != nil {
 				http.Error(w, "save failed", 500)
@@ -1664,35 +1481,31 @@ func main() {
 		s := rt.get()
 		session := store.CleanSession(firstNonEmpty(r.URL.Query().Get("session"), s.CurrentChar, "main"))
 		prof := profileFor(cfg.DataRoot, s, session)
-		logInterval := distillLogInterval(prof)
-		stateInterval := distillStateInterval(prof)
+		interval := distillInterval(prof)
 		maxTokens := s.DistillMaxTokens
 		if maxTokens <= 0 {
 			maxTokens = distillMaxTokens
 		}
 		meta := distill.LoadMeta(cfg.DataRoot, session)
-		// Captured window: everything after the log cursor, bounded exactly
-		// like a real run would bound it.
+		allSlots := distill.ListSlots(cfg.DataRoot, session)
+		// Pending window: everything after the cursor (first enable starts at
+		// the current end, so pending is 0 until new turns arrive).
 		freshMsgs, freshUsers := 0, 0
 		if all, err := st.LoadAll(session); err == nil {
-			start := meta.LogLastIndex
+			start := meta.LastIndex
+			if !meta.Initialized {
+				start = len(all)
+			}
 			if start < 0 || start > len(all) {
-				start = 0
+				start = len(all)
 			}
 			pending := all[start:]
 			if len(pending) > distillInputMaxMsgs {
 				pending = pending[len(pending)-distillInputMaxMsgs:]
 			}
 			freshMsgs = len(pending)
-			for _, m := range pending {
-				if m.Role == "user" {
-					freshUsers++
-				}
-			}
+			freshUsers = countUserTurns(pending)
 		}
-		logPrompt := distillPromptLog(prof, s)
-		statePrompt := distillPromptState(prof, s)
-		sheet := distill.Load(cfg.DataRoot, session)
 		recent := make([]obs.Entry, 0, 16)
 		for _, e := range obs.Recent(400) {
 			if strings.HasPrefix(e.Msg, "distill ") {
@@ -1703,25 +1516,20 @@ func main() {
 			recent = recent[len(recent)-12:]
 		}
 		ids, _ := distill.ListRunAudits(cfg.DataRoot)
+		prompt := distillPrompt(prof, s)
 		writeJSON(w, map[string]any{
 			"session": session, "enabled": prof.Distill.Enabled,
-			"interval":     logInterval, // legacy key
-			"log_interval": logInterval, "state_interval": stateInterval,
-			"model":      firstNonEmpty(s.DistillModel, defaultChatModel(s)),
-			"max_tokens": maxTokens, "max_input_msgs": distillInputMaxMsgs,
-			"max_chars": s.DistillMaxChars, "max_entry_chars": s.DistillMaxEntryChars,
-			"retain_days": s.DistillRetainDays, "state_max_days": s.DistillStateMaxDays,
-			"log_days": s.DistillLogDays, "state_days": s.DistillStateDays,
-			"max_log_per_day": s.DistillMaxLogPerDay, "recent_logs": s.DistillRecentLogs,
+			"interval":      interval,
+			"context_slots": prof.Distill.ContextSlots,
+			"model":         firstNonEmpty(s.DistillModel, defaultChatModel(s)),
+			"max_tokens":    maxTokens, "max_input_msgs": distillInputMaxMsgs,
+			"prompt": prompt, "default_prompt": distill.DefaultPrompt,
+			"prompt_is_default":    prof.Distill.Prompt == "" && s.DistillPrompt == "",
 			"vectorize_enabled":    s.DistillVectorizeEnabled,
 			"vectorize_collection": firstNonEmpty(writeCollection(cfg.DataRoot, s, session), "(none)"),
-			"prompt":               logPrompt, "default_prompt": distill.DefaultLogPrompt,
-			"log_prompt": logPrompt, "log_prompt_default": distill.DefaultLogPrompt,
-			"state_prompt": statePrompt, "state_prompt_default": distill.DefaultStatePrompt,
-			"prompt_is_default": prof.Distill.LogPrompt == "",
-			"meta":              meta,
-			"fresh_msgs":        freshMsgs, "fresh_user_turns": freshUsers,
-			"days": distill.DayCount(sheet), "sheet_chars": len([]rune(sheet)),
+			"meta":                 meta,
+			"slot_count":           len(allSlots),
+			"fresh_msgs":           freshMsgs, "fresh_user_turns": freshUsers,
 			"recent": recent, "ids": ids,
 		})
 	})
@@ -1991,7 +1799,7 @@ func main() {
 		all = append(all, cur...)
 		s := rt.get()
 		md := vectorize.BuildFull(session, userName, all,
-			distill.Load(cfg.DataRoot, session),
+			slotsSheet(cfg.DataRoot, session),
 			renderLocationText(cfg.DataRoot, s, locationHTTP, time.Now()), withArchives)
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.Header().Set("Content-Disposition", "attachment; filename=\""+session+" (timeline).md\"")
@@ -2210,7 +2018,7 @@ func main() {
 			writeMemoryError(w, memErr)
 			return
 		}
-		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctxFromSettings(s), Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, session), Sanitize: sanitizeEngine(s)})
+		res := engine.Assemble(engine.Input{Modules: modules, Cfg: ctxFromSettings(s), Turns: turns, Lists: listInputs(modules, ragItems, cfg.DataRoot, s, session), Sanitize: sanitizeEngine(s)})
 		upMsgs := buildUpMessages(res.Messages, upImages)
 		upBody := streamUpBody(model, upMsgs, in.Stream, 0)
 		auditID := time.Now().Format("20060102-150405.000")
@@ -3411,12 +3219,13 @@ func writeMemoryError(w http.ResponseWriter, err error) {
 	}})
 }
 
-// listInputs binds the RAG hits to every enabled rag module and the diary to
-// every enabled distilled_log module, so the engine treats them as L2
-// evictable lists. Both work even when the other source is empty.
+// listInputs binds the RAG hits to every enabled rag module and the newest
+// distilled memory slots to every enabled distilled module, so the engine
+// treats them as trimmable list sources with per-module floors. Both work
+// even when the other source is empty.
 const ragFloorHits = 3
 
-func listInputs(modules []engine.Module, rag []engine.Item, root, session string) []engine.ItemList {
+func listInputs(modules []engine.Module, rag []engine.Item, root string, s settings.Settings, session string) []engine.ItemList {
 	var out []engine.ItemList
 	for _, b := range modules {
 		if !b.Enabled {
@@ -3427,39 +3236,39 @@ func listInputs(modules []engine.Module, rag []engine.Item, root, session string
 			if len(rag) > 0 {
 				// Keep the best hits always online (memory is core, not
 				// optional): only hits beyond the floor may be evicted.
-				out = append(out, engine.ItemList{BlockID: b.ID, Items: rag, Floor: ragFloorHits, FloorFromHead: true, Weight: 1})
+				floor := b.Floor
+				if floor <= 0 {
+					floor = ragFloorHits
+				}
+				out = append(out, engine.ItemList{BlockID: b.ID, Items: rag, Floor: floor, FloorFromHead: true, Weight: 1})
 			}
-		case engine.KindDistilledLog:
-			items := distillItems(root, session)
+		case engine.KindDistilled:
+			items := distillItems(root, s, session)
 			if len(items) > 0 {
-				// Retain already enforces the character budget; the engine may
-				// evict further under context pressure, oldest first, keeping
-				// the newest entry.
-				out = append(out, engine.ItemList{BlockID: b.ID, Items: items, Floor: 1, FloorFromHead: false, Weight: 1})
+				floor := b.Floor
+				if floor <= 0 {
+					floor = 6
+				}
+				// FloorFromHead=false protects the newest slots (tail).
+				out = append(out, engine.ItemList{BlockID: b.ID, Items: items, Floor: floor, FloorFromHead: false, Weight: 1})
 			}
 		}
 	}
 	return out
 }
 
-// distillItems turns the diary's non-STATE entries into one evictable item per
-// entry, oldest first, with EvictRank rising with recency, so the engine drops
-// the oldest entries first.
-func distillItems(root, session string) []engine.Item {
-	s := settings.Load(root)
-	days := s.DistillLogDays
-	if days <= 0 {
-		days = 3
-	}
-	now := time.Now().In(loadTimeLocation(s.UserTimezone))
-	entries := distill.EntriesInWindow(root, session, days, now)
-	entries = distill.ShapeLogs(entries, s.DistillMaxEntryChars, s.DistillMaxLogPerDay)
-	if len(entries) == 0 {
+// distillItems returns the newest ContextSlots slots (oldest first) as
+// evictable items. EvictRank rises with recency, so the engine drops the
+// oldest extra slots first while the newest Floor slots stay protected.
+func distillItems(root string, s settings.Settings, session string) []engine.Item {
+	prof := profileFor(root, s, session)
+	slots := distill.TailSlots(root, session, prof.Distill.ContextSlots)
+	if len(slots) == 0 {
 		return nil
 	}
-	items := make([]engine.Item, 0, len(entries))
-	for i, e := range entries {
-		items = append(items, engine.Item{Text: e.Line(), EvictRank: float64(i)})
+	items := make([]engine.Item, 0, len(slots))
+	for i, sl := range slots {
+		items = append(items, engine.Item{Text: sl.Text, EvictRank: float64(i)})
 	}
 	return items
 }
@@ -3593,30 +3402,31 @@ func loadReittiMovements(root string, limit int) []map[string]any {
 	return out
 }
 
-// distillLogInterval / distillStateInterval resolve the effective schedule.
-func distillLogInterval(prof CharProfile) int {
-	if prof.Distill.LogInterval > 0 {
-		return prof.Distill.LogInterval
-	}
+// distillInterval / distillPrompt resolve the effective per-character schedule
+// and prompt (profile override -> legacy global -> compiled default).
+func distillInterval(prof CharProfile) int {
 	if prof.Distill.Interval > 0 {
 		return prof.Distill.Interval
 	}
 	return 4
 }
 
-func distillStateInterval(prof CharProfile) int {
-	if prof.Distill.StateInterval > 0 {
-		return prof.Distill.StateInterval
+func distillPrompt(prof CharProfile, s settings.Settings) string {
+	return firstNonEmpty(prof.Distill.Prompt, s.DistillPrompt, distill.DefaultPrompt)
+}
+
+// slotsSheet renders all distilled slots as one markdown section for the
+// full-export insurance file.
+func slotsSheet(root, session string) string {
+	slots := distill.ListSlots(root, session)
+	if len(slots) == 0 {
+		return ""
 	}
-	return 10
-}
-
-func distillPromptLog(prof CharProfile, s settings.Settings) string {
-	return firstNonEmpty(prof.Distill.LogPrompt, distill.DefaultLogPrompt)
-}
-
-func distillPromptState(prof CharProfile, s settings.Settings) string {
-	return firstNonEmpty(prof.Distill.StatePrompt, distill.DefaultStatePrompt)
+	var sb strings.Builder
+	for _, sl := range slots {
+		sb.WriteString("### " + sl.Slot + "\n" + sl.Text + "\n\n")
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 func countUserTurns(msgs []store.ChatMessage) int {
@@ -3629,39 +3439,83 @@ func countUserTurns(msgs []store.ChatMessage) int {
 	return n
 }
 
-func entriesText(es []distill.Entry) string {
-	lines := make([]string, 0, len(es))
-	for _, e := range es {
-		lines = append(lines, e.Line())
+// distillBatchEnd returns the exclusive end index of one distillation batch
+// starting at start: `interval` user turns plus the assistant replies that
+// follow the last one (stopping before the next user turn).
+func distillBatchEnd(msgs []store.ChatMessage, start, interval int) int {
+	if start < 0 {
+		start = 0
 	}
-	return strings.Join(lines, "\n")
+	if start >= len(msgs) {
+		return len(msgs)
+	}
+	if interval <= 0 {
+		interval = 4
+	}
+	users := 0
+	i := start
+	for ; i < len(msgs); i++ {
+		if msgs[i].Role == "user" {
+			if users >= interval {
+				break
+			}
+			users++
+		}
+	}
+	return i
 }
 
-// maybeDistill fires background distillation when either the L2 log schedule
-// or the L1 state schedule is due. Never blocks the chat path.
+// distillForceStart returns the start index of the last `interval` user turns
+// ending at len(msgs), so a manual force run always has something to distill
+// even when the auto cursor is already at the end.
+func distillForceStart(msgs []store.ChatMessage, interval int) int {
+	if len(msgs) == 0 {
+		return 0
+	}
+	if interval <= 0 {
+		interval = 4
+	}
+	users := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			users++
+			if users >= interval {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
+// maybeDistill fires background slot distillation when at least one interval
+// of user turns is pending. First enable starts the cursor at the current end
+// of the chat so old history is never re-distilled. One auto run catches up at
+// most 3 batches so a backlog drains gradually.
 func maybeDistill(st *store.Store, client *http.Client, root string, s settings.Settings, session string) {
 	prof := profileFor(root, s, session)
 	if !prof.Distill.Enabled {
 		return
 	}
-	logInterval := distillLogInterval(prof)
-	stateInterval := distillStateInterval(prof)
 	all, err := st.LoadAll(session)
 	if err != nil {
 		return
 	}
+	interval := distillInterval(prof)
 	meta := distill.LoadMeta(root, session)
-	logStart := meta.LogLastIndex
-	if logStart < 0 || logStart > len(all) {
-		logStart = 0
+	if !meta.Initialized {
+		meta.Initialized = true
+		meta.LastIndex = len(all)
+		if err := distill.SaveMeta(root, session, meta); err != nil {
+			obs.Warn("distill meta save failed", map[string]any{"session": session, "error": err.Error()})
+		}
+		return
 	}
-	stateStart := meta.StateLastIndex
-	if stateStart < 0 || stateStart > len(all) {
-		stateStart = 0
+	if meta.LastIndex < 0 || meta.LastIndex > len(all) {
+		meta.LastIndex = len(all)
+		_ = distill.SaveMeta(root, session, meta)
+		return
 	}
-	logDue := countUserTurns(all[logStart:]) >= logInterval
-	stateDue := countUserTurns(all[stateStart:]) >= stateInterval
-	if !logDue && !stateDue {
+	if countUserTurns(all[meta.LastIndex:]) < interval {
 		return
 	}
 	distillMu.Lock()
@@ -3679,44 +3533,32 @@ func maybeDistill(st *store.Store, client *http.Client, root string, s settings.
 			delete(distillBusy, session)
 			distillMu.Unlock()
 		}()
-		if logDue {
-			if _, err := runLogDistill(context.Background(), st, client, root, s, session, false); err != nil {
-				obs.Warn("distill log failed", map[string]any{"session": session, "error": err.Error()})
+		const maxBatches = 3
+		for b := 0; b < maxBatches; b++ {
+			all, err := st.LoadAll(session)
+			if err != nil {
+				return
 			}
-		}
-		if stateDue {
-			if _, err := runStateDistill(context.Background(), st, client, root, s, session, false); err != nil {
-				obs.Warn("distill state failed", map[string]any{"session": session, "error": err.Error()})
+			meta := distill.LoadMeta(root, session)
+			if meta.LastIndex < 0 || meta.LastIndex > len(all) {
+				return
+			}
+			if countUserTurns(all[meta.LastIndex:]) < interval {
+				return
+			}
+			if _, err := runSlotDistill(context.Background(), st, client, root, s, session, false); err != nil {
+				obs.Warn("distill slot failed", map[string]any{"session": session, "error": err.Error()})
+				return
 			}
 		}
 	}()
 }
 
-// runDistill is the compatibility/manual entry point: it runs the L2 log
-// extractor first, then the L1 state summariser on the refreshed log.
-func runDistill(ctx context.Context, st *store.Store, client *http.Client, root string, s settings.Settings, session string, force bool) (string, error) {
-	if _, logErr := runLogDistill(ctx, st, client, root, s, session, force); logErr != nil {
-		return "", logErr
-	}
-	sheet, stateErr := runStateDistill(ctx, st, client, root, s, session, force)
-	if stateErr != nil {
-		// The log is already persisted; surface the state error only when
-		// there is no usable sheet to return.
-		if sheet != "" {
-			obs.Warn("distill state failed after log", map[string]any{"session": session, "error": stateErr.Error()})
-			return sheet, nil
-		}
-		return "", stateErr
-	}
-	return sheet, nil
-}
-
-// forwardDistill performs the single upstream call loop shared by log and
-// state distillation. It retries ONLY when the response was empty or truncated
-// (finish_reason=length); a non-empty response that fails strict parsing is a
-// model/format failure, and retrying the identical request just doubles the
-// upstream API requests and cost.
-func forwardDistill(client *http.Client, s settings.Settings, model string, maxTokens int, prompt, userContent string, rec *distill.RunAudit, saveAudit func(), parse func(string) ([]distill.Entry, error)) (entries []distill.Entry, raw, outcome, errMsg string) {
+// forwardDistill performs the single upstream call loop for slot
+// distillation. It retries ONLY when the response was empty or truncated by
+// max_tokens (finish_reason=length); there is no strict line parser — any
+// non-empty, non-truncated text is a valid slot.
+func forwardDistill(client *http.Client, s settings.Settings, model string, maxTokens int, prompt, userContent string, rec *distill.RunAudit, saveAudit func()) (text, raw, outcome, errMsg string) {
 	upBody, _ := json.Marshal(map[string]any{
 		"model":      model,
 		"stream":     false,
@@ -3734,25 +3576,21 @@ func forwardDistill(client *http.Client, s settings.Settings, model string, maxT
 			rec.Outcome = "http-error"
 			rec.Error = fmt.Sprintf("HTTP %d: %s", status, excerpt(string(respBody), 200))
 			saveAudit()
-			return nil, "", rec.Outcome, fmt.Sprintf("上游 HTTP %d: %s", status, excerpt(string(respBody), 200))
+			return "", "", rec.Outcome, fmt.Sprintf("上游 HTTP %d: %s", status, excerpt(string(respBody), 200))
 		}
 		finish := replyFinish(respBody)
 		raw = strings.TrimSpace(replyText(respBody))
-		parsed, perr := parse(raw)
+		accepted, perr := distill.ValidateOutput(raw, finish)
 		rec.Attempts = append(rec.Attempts, distill.Attempt{
 			N: attempt, Finish: finish, Completion: usageCompletionTokens(usage),
 			ReasoningChars: replyReasoningLen(respBody),
 			Reasoning:      capRunes(replyReasoning(respBody), 30000),
 			DeltaChars:     len([]rune(raw)),
 		})
-		truncated := finish == "length"
-		if perr == nil && !truncated {
+		if perr == nil {
 			rec.Outcome = "ok"
 			saveAudit()
-			return parsed, raw, "", ""
-		}
-		if perr == nil && truncated {
-			perr = fmt.Errorf("truncated by max_tokens (finish_reason=length)")
+			return accepted, raw, "", ""
 		}
 		obs.Warn("distill attempt rejected", map[string]any{
 			"session": rec.Session, "kind": rec.Kind, "model": model, "attempt": attempt,
@@ -3760,164 +3598,93 @@ func forwardDistill(client *http.Client, s settings.Settings, model string, maxT
 			"delta_len": len(raw), "reasoning_len": replyReasoningLen(respBody),
 			"error": perr.Error(), "excerpt": excerpt(raw, 200),
 		})
-		retryable := strings.TrimSpace(raw) == "" || truncated
+		retryable := strings.TrimSpace(raw) == "" || finish == "length"
 		if !retryable || attempt == 2 {
 			rec.Delta = raw
-			if strings.TrimSpace(raw) == "" {
+			switch {
+			case strings.TrimSpace(raw) == "":
 				rec.Outcome = "empty-delta"
 				rec.Error = "upstream returned an empty delta"
-			} else {
+			case finish == "length":
+				rec.Outcome = "truncated"
+				rec.Error = "distill output was truncated by max_tokens (finish_reason=length): " + perr.Error()
+			default:
 				rec.Outcome = "parse-failed"
-				rec.Error = "distill output could not be parsed (keeping old records): " + perr.Error()
+				rec.Error = "distill output rejected: " + perr.Error()
 			}
 			saveAudit()
-			return nil, raw, rec.Outcome, rec.Error
+			return "", raw, rec.Outcome, rec.Error
 		}
 		saveAudit()
 	}
-	return nil, raw, "parse-failed", "distill output could not be parsed (keeping old records)"
+	return "", raw, "empty-delta", "distill failed after retry"
 }
 
-// runLogDistill performs one L2 user-log extraction pass and appends the new
-// entries to user_logs.jsonl.
-func runLogDistill(ctx context.Context, st *store.Store, client *http.Client, root string, s settings.Settings, session string, force bool) (string, error) {
+// runSlotDistill performs one distillation run: it formats the pending
+// conversation since the cursor (or the recent interval on a force run),
+// sends it with the optional Reitti movement evidence, validates the reply
+// loosely (non-empty / not truncated), appends ONE timestamped slot to
+// distill_slots.jsonl and advances the cursor only on success.
+func runSlotDistill(ctx context.Context, st *store.Store, client *http.Client, root string, s settings.Settings, session string, force bool) (distill.Slot, error) {
+	var zero distill.Slot
 	prof := profileFor(root, s, session)
-	interval := distillLogInterval(prof)
+	interval := distillInterval(prof)
 	maxTokens := s.DistillMaxTokens
 	if maxTokens <= 0 {
 		maxTokens = distillMaxTokens
 	}
 	all, err := st.LoadAll(session)
 	if err != nil {
-		return "", err
+		return zero, err
 	}
 	meta := distill.LoadMeta(root, session)
-	if meta.LogLastIndex < 0 || meta.LogLastIndex > len(all) {
-		meta.LogLastIndex = 0
+	if meta.LastIndex < 0 || meta.LastIndex > len(all) {
+		meta.LastIndex = len(all)
 	}
-	fresh := all[meta.LogLastIndex:]
-	if len(fresh) > distillInputMaxMsgs {
-		fresh = fresh[len(fresh)-distillInputMaxMsgs:]
+	if !meta.Initialized && !force {
+		// First enable starts at the end; never re-distill old history.
+		meta.Initialized = true
+		meta.LastIndex = len(all)
+		_ = distill.SaveMeta(root, session, meta)
+		return zero, fmt.Errorf("no new messages to distill")
 	}
-	timeline := distill.FormatTimeline(session, s.UserName, fresh)
-	if timeline == "" && force && len(all) > 0 {
-		start := len(all) - interval*2
-		if start < 0 {
-			start = 0
+	var from, to int
+	if force && (!meta.Initialized || meta.LastIndex >= len(all)) {
+		if len(all) == 0 {
+			return zero, fmt.Errorf("no messages to distill")
 		}
-		fresh = all[start:]
-		if len(fresh) > distillInputMaxMsgs {
-			fresh = fresh[len(fresh)-distillInputMaxMsgs:]
-		}
-		timeline = distill.FormatTimeline(session, s.UserName, fresh)
+		from = distillForceStart(all, interval)
+		to = len(all)
+	} else {
+		from = meta.LastIndex
+		to = distillBatchEnd(all, from, interval)
 	}
+	if to > len(all) {
+		to = len(all)
+	}
+	if to-from > distillInputMaxMsgs {
+		from = to - distillInputMaxMsgs
+	}
+	if to <= from {
+		return zero, fmt.Errorf("no new messages to distill")
+	}
+	batch := all[from:to]
+	timeline := distill.FormatTimeline(session, s.UserName, batch)
 	if timeline == "" {
-		return "", fmt.Errorf("no new messages to distill")
+		return zero, fmt.Errorf("no dialogue to distill")
 	}
-	recentLogs := distill.RecentLogEntries(root, session, s.DistillRecentLogs)
 	movement := fetchReittiMovement(ctx, s, root, session, meta)
-	prompt := applyMacros(distillPromptLog(prof, s), time.Now().In(loadTimeLocation(s.UserTimezone)), firstNonEmpty(s.UserName, "user"))
-	model := firstNonEmpty(s.DistillModel, defaultChatModel(s))
-	userContent := distill.BuildLogUser(recentLogs, movement, timeline)
-	runID := time.Now().Format("20060102-150405.000")
-	started := time.Now()
-	rec := distill.RunAudit{
-		ID: runID, Time: started.Format(time.RFC3339), Session: session, Kind: "log", Force: force,
-		Model: model, MaxTokens: maxTokens,
-		FreshFrom: len(all) - len(fresh), FreshTo: len(all), FreshMsgs: len(fresh),
-		RecentLogChars: len([]rune(recentLogs)),
-		MovementChars:  len([]rune(movement)), TimelineChars: len([]rune(timeline)),
-	}
-	saveAudit := func() {
-		rec.ElapsedMS = time.Since(started).Milliseconds()
-		if err := distill.SaveRunAudit(root, rec); err != nil {
-			obs.Warn("distill audit write failed", map[string]any{"session": session, "error": err.Error()})
-		}
-	}
-	obs.Info("distill log start", map[string]any{
-		"session": session, "model": model, "max_tokens": maxTokens,
-		"fresh_msgs": len(fresh), "prompt_chars": len(prompt), "input_chars": len(userContent),
-		"recent_logs": len(recentLogs), "movement": movement != "", "force": force,
-	})
-	entries, raw, outcome, errMsg := forwardDistill(client, s, model, maxTokens, prompt, userContent, &rec, saveAudit, distill.ParseLogDelta)
-	if outcome != "" {
-		p := writeDistillTmp(root, s, session, fresh, len(all)-len(fresh), len(all), raw, outcome, movement, time.Now())
-		autoVectorize(root, s, session, p)
-		return "", fmt.Errorf("%s", errMsg)
-	}
-	if len(entries) > 0 {
-		if err := distill.AppendLogs(root, session, distill.LogRecord{
-			Slot: started.Format(time.RFC3339), From: len(all) - len(fresh), To: len(all), Entries: entries,
-		}); err != nil {
-			return "", err
-		}
-	}
-	rec.Delta = raw
-	saveAudit()
-	meta.LastRun = time.Now().Format(time.RFC3339)
-	meta.LastIndex = len(all)
-	meta.LogLastIndex = len(all)
-	meta.LogTurns = 0
-	meta.Runs++
-	meta.LogRuns++
-	meta.LastLogRun = meta.LastRun
-	meta.LastLogStatus = "ok"
-	meta.LastStatus = "ok"
-	_ = distill.SaveMeta(root, session, meta)
-	final := distill.Load(root, session)
-	if msg, err := st.AppendChat(session, "distilled_memory", final); err == nil {
-		events.publish(session, msg)
-	}
-	p := writeDistillTmp(root, s, session, fresh, len(all)-len(fresh), len(all), raw, "ok", movement, time.Now())
-	autoVectorize(root, s, session, p)
-	obs.Info("distill log ok", map[string]any{
-		"session": session, "added": len(entries), "runs": meta.LogRuns, "model": model,
-		"max_tokens": maxTokens, "fresh_msgs": len(fresh),
-	})
-	return final, nil
-}
-
-// runStateDistill performs one L1 state-summary pass over the clean user logs
-// and appends the updated per-day summary to user_state.jsonl.
-func runStateDistill(ctx context.Context, st *store.Store, client *http.Client, root string, s settings.Settings, session string, force bool) (string, error) {
-	prof := profileFor(root, s, session)
-	maxTokens := s.DistillMaxTokens
-	if maxTokens <= 0 {
-		maxTokens = distillMaxTokens
-	}
-	all, err := st.LoadAll(session)
-	if err != nil {
-		return "", err
-	}
-	meta := distill.LoadMeta(root, session)
-	if meta.StateLastIndex < 0 || meta.StateLastIndex > len(all) {
-		meta.StateLastIndex = 0
-	}
 	now := time.Now().In(loadTimeLocation(s.UserTimezone))
-	stateDays := s.DistillStateDays
-	if stateDays <= 0 {
-		stateDays = 7
-	}
-	recent := distill.EntriesInWindow(root, session, stateDays, now)
-	recent = distill.ShapeLogs(recent, s.DistillMaxEntryChars, s.DistillMaxLogPerDay)
-	if len(recent) > 300 {
-		recent = recent[len(recent)-300:]
-	}
-	if len(recent) == 0 {
-		return "", fmt.Errorf("no user logs to summarise yet")
-	}
-	recentLogs := entriesText(recent)
-	state := distill.StateForContext(root, session, stateDays, now)
-	prompt := applyMacros(distillPromptState(prof, s), now, firstNonEmpty(s.UserName, "user"))
+	prompt := applyMacros(distillPrompt(prof, s), now, firstNonEmpty(s.UserName, "user"))
 	model := firstNonEmpty(s.DistillModel, defaultChatModel(s))
-	userContent := distill.BuildStateUser(state, recentLogs)
-	runID := time.Now().Format("20060102-150405.000")
+	userContent := distill.BuildUser(movement, timeline)
+	runID := now.Format("20060102-150405.000")
 	started := time.Now()
 	rec := distill.RunAudit{
-		ID: runID, Time: started.Format(time.RFC3339), Session: session, Kind: "state", Force: force,
+		ID: runID, Time: started.Format(time.RFC3339), Session: session, Kind: "slot", Force: force,
 		Model: model, MaxTokens: maxTokens,
-		FreshFrom: meta.StateLastIndex, FreshTo: len(all),
-		StateChars: len([]rune(state)), RecentLogChars: len([]rune(recentLogs)),
+		FreshFrom: from, FreshTo: to, FreshMsgs: len(batch), UserTurns: countUserTurns(batch),
+		MovementChars: len([]rune(movement)), TimelineChars: len([]rune(timeline)),
 	}
 	saveAudit := func() {
 		rec.ElapsedMS = time.Since(started).Milliseconds()
@@ -3925,67 +3692,49 @@ func runStateDistill(ctx context.Context, st *store.Store, client *http.Client, 
 			obs.Warn("distill audit write failed", map[string]any{"session": session, "error": err.Error()})
 		}
 	}
-	obs.Info("distill state start", map[string]any{
+	obs.Info("distill slot start", map[string]any{
 		"session": session, "model": model, "max_tokens": maxTokens,
-		"input_chars": len(userContent), "recent_logs": len(recent), "force": force,
+		"fresh_msgs": len(batch), "fresh_user_turns": rec.UserTurns,
+		"prompt_chars": len(prompt), "input_chars": len(userContent),
+		"movement": movement != "", "force": force,
 	})
-	entries, _, outcome, errMsg := forwardDistill(client, s, model, maxTokens, prompt, userContent, &rec, saveAudit, distill.ParseStateDelta)
+	text, raw, outcome, errMsg := forwardDistill(client, s, model, maxTokens, prompt, userContent, &rec, saveAudit)
 	if outcome != "" {
-		return "", fmt.Errorf("%s", errMsg)
+		meta.LastStatus = outcome
+		_ = distill.SaveMeta(root, session, meta)
+		p := writeDistillTmp(root, s, session, batch, from, to, raw, outcome, movement, time.Now())
+		autoVectorize(root, s, session, p)
+		return zero, fmt.Errorf("%s", errMsg)
 	}
-	if len(entries) > 0 {
-		if err := distill.AppendStates(root, session, distill.StateRecord{
-			Slot: started.Format(time.RFC3339), From: meta.StateLastIndex, To: len(all), Entries: entries,
-		}); err != nil {
-			return "", err
-		}
+	slot := distill.Slot{
+		Slot:      started.Format(time.RFC3339),
+		From:      from,
+		To:        to,
+		Msgs:      len(batch),
+		UserTurns: rec.UserTurns,
+		Text:      text,
 	}
+	if err := distill.AppendSlot(root, session, slot); err != nil {
+		return zero, err
+	}
+	rec.Delta = text
+	saveAudit()
+	meta.Initialized = true
+	meta.LastIndex = to
 	meta.LastRun = time.Now().Format(time.RFC3339)
-	meta.StateLastIndex = len(all)
-	meta.StateTurns = 0
 	meta.Runs++
-	meta.StateRuns++
-	meta.LastStateRun = meta.LastRun
-	meta.LastStateStatus = "ok"
 	meta.LastStatus = "ok"
-	_ = distill.SaveMeta(root, session, meta)
-	final := distill.Load(root, session)
-	if msg, err := st.AppendChat(session, "distilled_memory", final); err == nil {
-		events.publish(session, msg)
+	if err := distill.SaveMeta(root, session, meta); err != nil {
+		obs.Warn("distill meta save failed", map[string]any{"session": session, "error": err.Error()})
 	}
-	obs.Info("distill state ok", map[string]any{
-		"session": session, "updated_days": len(entries), "runs": meta.StateRuns, "model": model,
+	p := writeDistillTmp(root, s, session, batch, from, to, text, "ok", movement, time.Now())
+	autoVectorize(root, s, session, p)
+	obs.Info("distill slot ok", map[string]any{
+		"session": session, "runs": meta.Runs, "model": model,
+		"max_tokens": maxTokens, "fresh_msgs": len(batch), "user_turns": rec.UserTurns,
+		"slot_chars": len([]rune(text)),
 	})
-	_ = ctx
-	return final, nil
-}
-
-// distillRetainOpts builds the retention policy from settings, applying the
-// same defaults the UI documents when a field is missing/zero.
-func distillRetainOpts(s settings.Settings) distill.RetainOptions {
-	o := distill.RetainOptions{
-		MaxChars:      s.DistillMaxChars,
-		MaxEntryChars: s.DistillMaxEntryChars,
-		StateMaxDays:  s.DistillStateMaxDays,
-		KeepDays:      s.DistillRetainDays,
-		MaxPerDay:     s.DistillMaxLogPerDay,
-	}
-	if o.MaxChars <= 0 {
-		o.MaxChars = 4000
-	}
-	if o.MaxEntryChars <= 0 {
-		o.MaxEntryChars = 300
-	}
-	if o.StateMaxDays <= 0 {
-		o.StateMaxDays = 30
-	}
-	if o.KeepDays <= 0 {
-		o.KeepDays = 3
-	}
-	if o.MaxPerDay <= 0 {
-		o.MaxPerDay = 40
-	}
-	return o
+	return slot, nil
 }
 
 // writeDistillTmp renders one auto vectorize file (raw window + delta +

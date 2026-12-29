@@ -6,20 +6,23 @@ package engine
 // (rendered at assemble time, user timezone, no freshness caveat), while the
 // Location line carries its OWN freshness in the wording ("GPS fix 5 min ago"
 // vs "last GPS fix ... ; user may have moved since"). There is no block-level
-// [LIVE]/stale claim that could contradict the data inside it — the old
+// [LIVE]/[stale] claim that could contradict the data inside it — the old
 // "[LIVE] ... 已过期" combination made models distrust (or over-trust) the
 // whole line. See location.renderLocationText for the location phrasing.
 const DefaultTimeAnchorTemplate = "<Current_Context>\nTime: {{isodate}} {{weekday}} {{time12}} ({{timezone}})\nLocation: {{location}}\n</Current_Context>"
 
 // DefaultModules returns the starter set of compiled-in modules.
 //
-// Order decides position only. Each module carries a Level:
-//   - L1 locked  : never trimmed (identity + live memory).
-//   - L2 trim    : evictable (RAG hits, chat) under one unified policy.
-//   - L3 elastic : dropped entirely first (experimental modules).
+// Order decides position only. Each module carries a Level and a Floor:
+//   - L1 locked : never trimmed (identity + live context).
+//   - L2 distilled memory: evicted last among trimmable modules.
+//   - L3 RAG     : evicted before distilled memory.
+//   - L4 chat    : evicted before RAG.
+//   - L5/L6 other: evicted first.
 //
-// Placeholders ({{isodate}} {{time}} {{character_card}} …) are filled at
-// assemble time by the binary; there is no SillyTavern-style user macro layer.
+// Each trimmable module keeps at least its Floor (items/slots/hits/turns, or
+// chars for web_search) regardless of budget; floors that exceed the soft
+// target are still sent up to the hard max_input ceiling.
 func DefaultModules() []Module {
 	return []Module{
 		{
@@ -35,37 +38,26 @@ func DefaultModules() []Module {
 			Template: "{{character_card}}",
 		},
 		{
-			// Current one-line-per-day snapshot. Small and code-capped, so it
-			// stays L1: the identity/state layer is always present.
-			ID: "distilled_state", Kind: KindDistilledState, Role: "system", Order: 40, Enabled: true,
-			Level: LevelLocked, Collection: "default",
-			Template: "<User State(Distilled Memory)>\n{{distilled_state}}\n</User State>",
+			// One slot per distillation run; newest slots are injected first.
+			ID: "distilled", Kind: KindDistilled, Role: "system", Order: 40, Enabled: true,
+			Level: LevelTrim, Floor: 6, Collection: "default",
+			Template: "<Memory>\n{{items}}\n</Memory>",
 		},
 		{
-			// The diary. L2 with the highest evict priority: under budget
-			// pressure the oldest whole days are dropped by the engine (never
-			// by the LLM) after chat and RAG have given way.
-			ID: "distilled_log", Kind: KindDistilledLog, Role: "system", Order: 41, Enabled: true,
-			Level: LevelTrim, Collection: "default",
-			Template: "<Memory Log>\n{{items}}\n</Memory Log>",
-		},
-		{
+			// External retrieval; kept above chat history but below distilled memory.
 			ID: "rag", Kind: KindRAG, Role: "system", Order: 55, Enabled: true,
-			Level: LevelTrim, Collection: "personal_memory",
+			Level: LevelRAG, Floor: 3, Collection: "personal_memory",
 			Template: "<RAG_qdrant>\n{{rag}}\n</RAG_qdrant>",
 		},
 		{
-			// The raw result of a web search, injected for the turn the
-			// /web_search command ran on. It is L2 so it can be dropped
-			// under budget pressure, and it keeps a higher evict priority
-			// than RAG: while it is there, it is the freshest thing in the
-			// context.
+			// Raw result of a /web_search command. Lowest tier: dropped first
+			// beyond its character floor while it is in scope.
 			ID: "web_search", Kind: KindWebSearch, Role: "system", Order: 56, Enabled: true,
-			Level: LevelTrim, KeepTurns: 1,
+			Level: LevelOther, KeepTurns: 1, FloorChars: 500,
 			Template: "<Web_Search>\n{{web_search}}\n</Web_Search>",
 		},
 		{
-			ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelTrim,
+			ID: "chat", Kind: KindChat, Role: "user", Order: 100, Enabled: true, Level: LevelChat,
 		},
 	}
 }

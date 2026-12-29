@@ -22,7 +22,7 @@ type RunAudit struct {
 	ID        string `json:"id"`
 	Time      string `json:"time"`
 	Session   string `json:"session"`
-	Kind      string `json:"kind,omitempty"` // log | state
+	Kind      string `json:"kind,omitempty"` // slot | log | state (legacy)
 	Force     bool   `json:"force"`
 	Model     string `json:"model"`
 	MaxTokens int    `json:"max_tokens"`
@@ -36,6 +36,7 @@ type RunAudit struct {
 	FreshFrom int `json:"fresh_from"`
 	FreshTo   int `json:"fresh_to"`
 	FreshMsgs int `json:"fresh_msgs"`
+	UserTurns int `json:"user_turns,omitempty"`
 
 	// Rune counts of the input sections, so a huge capture is obvious at a
 	// glance without opening the request.

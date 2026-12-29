@@ -695,8 +695,11 @@ let modules = [];
 let moduleCatalog = [];
 const MODULE_LEVELS = [
   { v: 1, t: 'L1 locked (never trimmed)' },
-  { v: 2, t: 'L2 trimmable (evicted after floor)' },
-  { v: 3, t: 'L3 elastic (dropped first)' },
+  { v: 2, t: 'L2 distilled (evicted last)' },
+  { v: 3, t: 'L3 RAG' },
+  { v: 4, t: 'L4 chat history' },
+  { v: 5, t: 'L5 other (evicted first)' },
+  { v: 6, t: 'L6 other (evicted first)' },
 ];
 function specFor(kind) { return moduleCatalog.find((s) => s.kind === kind) || null; }
 async function loadModules() {
@@ -784,6 +787,8 @@ function renderModules() {
           <label>role <select data-id="${m.id}" data-k="role">${roleOpts}</select></label>
           <label>level <select data-id="${m.id}" data-k="level" title="Eviction tier">${levelOpts}</select></label>
           <label>priority <input type="number" data-id="${m.id}" data-k="evict_priority" value="${m.evict_priority ?? ''}" placeholder="auto" style="width:64px"></label>
+          ${['distilled', 'rag', 'chat'].includes(m.kind) ? `<label title="Minimum items kept regardless of budget (slots / hits / turns)">floor <input type="number" min="0" data-id="${m.id}" data-k="floor" value="${m.floor ?? spec.default_floor ?? ''}" placeholder="${spec.default_floor ?? ''}" style="width:64px"></label>` : ''}
+          ${m.kind === 'web_search' ? `<label title="Minimum characters kept under budget pressure">floor chars <input type="number" min="0" data-id="${m.id}" data-k="floor_chars" value="${m.floor_chars ?? spec.default_floor_chars ?? ''}" placeholder="${spec.default_floor_chars ?? ''}" style="width:80px"></label>` : ''}
           ${m.kind === 'web_search' ? `<label title="How many turns the raw search result stays in the context, counted from the turn the search ran on. 1 = that turn only; the vectorized copy carries it further.">keep turns <input type="number" min="1" max="20" data-id="${m.id}" data-k="keep_turns" value="${m.keep_turns || 1}" style="width:64px"></label>` : ''}
           ${m.collection ? `<span class="meta">collection: ${esc(m.collection)}</span>` : ''}
         </div>
@@ -806,6 +811,9 @@ function renderModules() {
       else if (k === 'keep_turns') {
         const v = +inp.value;
         m.keep_turns = v > 0 ? v : 1;
+      } else if (k === 'floor' || k === 'floor_chars') {
+        const v = +inp.value;
+        if (v > 0) m[k] = v; else delete m[k];
       } else m[k] = inp.value;
       scheduleModuleSave();
     };
@@ -824,8 +832,8 @@ function renderModules() {
 }
 function ctxCfg() {
   return {
-    max_input_tokens: settings.max_input_tokens,
-    headroom: settings.headroom,
+    max_input_tokens: 16384,
+    headroom: 4096,
     history_min_turns: settings.history_min_turns,
   };
 }
@@ -1497,9 +1505,8 @@ $('#btn-archive').onclick = async () => {
 /* ---------- audit: dry-run compile + per-generation replay ---------- */
 function esc(s) { return String(s ?? '').replace(/</g, '&lt;'); }
 function tierBadge(level) {
-  if (level === 1) return '<span class="tier-badge l1">L1 · Locked</span>';
-  if (level === 2) return '<span class="tier-badge l2">L2 · Trim</span>';
-  if (level === 3) return '<span class="tier-badge l3">L3 · Elastic</span>';
+  const names = { 1: 'L1 · Locked', 2: 'L2 · Distilled', 3: 'L3 · RAG', 4: 'L4 · Chat', 5: 'L5 · Other', 6: 'L6 · Other' };
+  if (names[level]) return `<span class="tier-badge l${level}">${names[level]}</span>`;
   return `<span class="tier-badge">L${esc(level || '?')}</span>`;
 }
 function pctWidth(n, d) {
@@ -1653,8 +1660,7 @@ function renderDistillAuditText(a) {
   const out = [];
   out.push(`OUTCOME ${String(a.outcome || '?').toUpperCase()}${a.error ? ' — ' + a.error : ''}`);
   out.push(
-    `captured ${fmtNum(a.fresh_msgs)} msgs (index ${a.fresh_from ?? '?'} → ${a.fresh_to ?? '?'})` +
-    ` · state ${fmtNum(a.state_chars)}c · recent ${fmtNum(a.recent_log_chars)}c` +
+    `captured ${fmtNum(a.fresh_msgs)} msgs / ${fmtNum(a.user_turns)} user turns (index ${a.fresh_from ?? '?'} → ${a.fresh_to ?? '?'})` +
     ` · movement ${fmtNum(a.movement_chars)}c · timeline ${fmtNum(a.timeline_chars)}c` +
     ` · ${fmtNum(a.elapsed_ms)} ms`
   );
@@ -1850,9 +1856,9 @@ function renderAuditOverview(a, modelCount) {
     <b>How TavernLab manages this context</b>
     <div class="policy-grid">
       <div><span class="policy-k">Input only</span> TavernLab only controls the input prompt: no reply floor, no output reserve, no <code>max_tokens</code> ceiling. Output is not budgeted; thinking is telemetry only.</div>
-      <div><span class="policy-k">Headroom</span> Soft target = <code>max input − headroom</code>. Headroom is a safety margin for estimator error / drift: larger trims earlier, smaller trims later.</div>
-      <div><span class="policy-k">L1 · Locked</span> time_anchor, system, character and distilled_state are always sent; they are never trimmed.</div>
-      <div><span class="policy-k">L3 · Elastic</span> Over 50% of max input, experimental L3 blocks are dropped first (before L2). Over 70%, non-floor L2 items are trimmed toward the 70% cap / soft target: oldest chat turns first (newest N turns protected), then weakest extra RAG hits (top hits floored), then old diary entries (newest day protected).</div>
+      <div><span class="policy-k">Fixed window</span> Max input is fixed at <code>16384</code> with <code>4096</code> headroom: the soft trim target is <code>12288</code>. Floors may use the headroom; the hard ceiling stays <code>16384</code> and overflow is flagged only past it.</div>
+      <div><span class="policy-k">L1 · Locked</span> system, time_anchor, character and note modules are always sent; they are never trimmed.</div>
+      <div><span class="policy-k">Tiers &amp; floors</span> Higher levels are evicted first: L5/L6 other → L4 chat → L3 RAG → L2 distilled (evicted last). Each module always keeps its floor (distilled newest slots, top RAG hits, newest chat turns, web_search chars); within a tier, oldest chat turns, weakest extra RAG hits and oldest extra slots go first.</div>
     </div>
   </div>
   <div class="audit-card-head" style="margin-top:14px"><div><b>Recent turns</b><div class="meta">Context management status per generation — click any row to inspect it above.</div></div></div>
@@ -1973,11 +1979,13 @@ async function refreshDistillAudit() {
     const last = m.last_run ? m.last_run.replace('T', ' ').replace(/\+.*$/, '') : 'never';
     const vec = j.vectorize_enabled ? `on → ${j.vectorize_collection}` : 'off';
     const lastEvt = (j.recent || []).slice(-1)[0];
+    const need = Math.max(0, (j.interval || 4) - (j.fresh_user_turns || 0));
     sum.innerHTML =
       `<b>${esc(j.session)}</b> · ${esc(state)} · last ok <b>${esc(last)}</b>` +
       ` · runs ${m.runs || 0} · latest attempt <b>${esc(lastEvt ? lastEvt.msg : '?')}</b>` +
-      ` · ${j.days || 0} days / ${j.sheet_chars || 0} chars` +
+      ` · ${j.slot_count || 0} slot(s)` +
       `<br>pending now: ${j.fresh_msgs || 0} message(s), ${j.fresh_user_turns || 0} user turn(s)` +
+      ` · ${need ? need + ' more to auto-run' : 'ready'}` +
       ` · last index ${m.last_index || 0}` +
       ` · vectorize ${esc(vec)}${m.last_vectorize_error ? ' · ⚠ ' + esc(m.last_vectorize_error) : ''}`;
     const params = $('#distill-audit-params');
@@ -1986,9 +1994,9 @@ async function refreshDistillAudit() {
         'model ' + (j.model || '(main chat model)'),
         'max_tokens ' + (j.max_tokens ?? '?'),
         'max input msgs ' + (j.max_input_msgs ?? '?'),
-        'fact sheet cap ' + (j.max_chars ?? '?') + ' chars',
-        'entry cap ' + (j.max_entry_chars ?? '?'),
-        'recent logs ' + (j.recent_logs ?? '?'),
+        'interval ' + (j.interval ?? '?') + ' user turns',
+        'context slots ' + (j.context_slots ?? '?'),
+        'prompt ' + (j.prompt_is_default ? 'built-in default' : 'custom'),
         'vectorize ' + (j.vectorize_enabled ? 'on' : 'off') + ' → ' + (j.vectorize_collection || '(none)'),
       ].join(' · ');
     }
@@ -2291,8 +2299,7 @@ $('#char-file').onchange = async (e) => {
 // distiller WRITES into. Switching characters switches the whole setup, so this
 // page always shows the ACTIVE character's values — never a hidden global.
 let memAvailable = null; // cached /api/mcp/collections
-let memPromptDefault = ''; // built-in log prompt, used to keep "untouched" = default
-let memStatePromptDefault = ''; // built-in state prompt
+let memPromptDefault = ''; // built-in distill prompt, used to keep "untouched" = default
 let memRouteDefaults = {}; // built-in reranker probe sentences
 let memRouteCustom = {}; // per-collection custom overrides (settings.rag_route_probes)
 
@@ -2446,43 +2453,48 @@ function renderWrite(list, value) {
   sel.value = value || '';
 }
 
-function renderSections(sections) {
-  const wrap = $('#mem-sections');
+function renderSlots(slots, meta, contextSlots) {
+  const wrap = $('#mem-slots');
   if (!wrap) return;
   wrap.textContent = '';
-  if (!sections || !sections.length) {
-    const s = document.createElement('span');
-    s.className = 'meta';
-    s.textContent = 'No memory yet — chat a few turns or press Distill now.';
-    wrap.appendChild(s);
+  if (!slots || !slots.length) {
+    const sp = document.createElement('span');
+    sp.className = 'meta';
+    sp.textContent = 'No slots yet — chat a few turns or press Distill now.';
+    wrap.appendChild(sp);
     return;
   }
-  for (const sec of sections) {
+  const total = slots.length;
+  const pool = Math.max(1, +contextSlots || 12);
+  // slots arrive oldest-first; show newest first so the injected window is on top.
+  for (let i = total - 1; i >= 0; i--) {
+    const sl = slots[i];
+    const newestRank = total - 1 - i; // 0 = newest
+    const inPool = newestRank < pool;
     const box = document.createElement('div');
     box.className = 'mem-section';
     const head = document.createElement('div');
     head.className = 'mem-section-head';
     const t = document.createElement('b');
-    t.textContent = sec.tag;
+    const when = (sl.slot || '').replace('T', ' ').replace(/\+.*$/, '');
+    t.textContent = (inPool ? '● ' : '○ ') + when;
     const c = document.createElement('span');
     c.className = 'meta';
-    c.textContent = (sec.entries || []).length + ' entries';
+    const parts = [];
+    parts.push(inPool ? 'inject pool' : 'older (not injected)');
+    if (sl.user_turns) parts.push(sl.user_turns + ' user turns');
+    if (sl.msgs) parts.push(sl.msgs + ' msgs');
+    if (sl.from != null && sl.to != null) parts.push('#' + sl.from + '→' + sl.to);
+    c.textContent = parts.join(' · ');
     head.append(t, c);
     box.appendChild(head);
     const body = document.createElement('div');
     body.className = 'mem-section-body';
-    for (const e of (sec.entries || [])) {
-      const line = document.createElement('div');
-      line.className = 'mem-line';
-      const when = document.createElement('span');
-      when.className = 'mem-when';
-      when.textContent = e.time ? `${e.date} ${e.time}` : e.date;
-      const txt = document.createElement('span');
-      txt.className = 'mem-text';
-      txt.textContent = e.text;
-      line.append(when, txt);
-      body.appendChild(line);
-    }
+    const pre = document.createElement('div');
+    pre.className = 'mem-text';
+    pre.style.whiteSpace = 'pre-wrap';
+    pre.textContent = sl.text || '';
+    body.appendChild(pre);
     box.appendChild(body);
     wrap.appendChild(box);
   }
@@ -2526,20 +2538,14 @@ async function loadMemoryProfile() {
       } else { warn.classList.add('hidden'); }
     }
     if ($('#mem-distill-enabled')) $('#mem-distill-enabled').checked = !!dist.enabled;
-    if ($('#mem-distill-log-interval')) $('#mem-distill-log-interval').value = dist.log_interval || dist.interval || 4;
-    if ($('#mem-distill-state-interval')) $('#mem-distill-state-interval').value = dist.state_interval || 10;
-    if ($('#mem-log-days')) $('#mem-log-days').value = dist.log_days || 3;
-    if ($('#mem-state-days')) $('#mem-state-days').value = dist.state_days || 7;
-    // Prompt boxes always show the prompt that will actually be sent: the
+    if ($('#mem-distill-interval')) $('#mem-distill-interval').value = dist.interval || 4;
+    if ($('#mem-context-slots')) $('#mem-context-slots').value = dist.context_slots || 12;
+    // The prompt box always shows the prompt that will actually be sent: the
     // character's own prompt when set, otherwise the built-in default.
-    if ($('#mem-distill-log-prompt')) {
-      $('#mem-distill-log-prompt').value = dist.log_prompt || dist.default_prompt || dist.prompt || '';
+    if ($('#mem-distill-prompt')) {
+      $('#mem-distill-prompt').value = dist.prompt || dist.default_prompt || '';
     }
-    memPromptDefault = dist.log_prompt_default || dist.default_prompt || '';
-    if ($('#mem-distill-state-prompt')) {
-      $('#mem-distill-state-prompt').value = dist.state_prompt || dist.state_prompt_default || '';
-    }
-    memStatePromptDefault = dist.state_prompt_default || '';
+    memPromptDefault = dist.default_prompt || '';
     if ($('#mem-distill-model')) {
       const want = dist.model || '';
       const sel = $('#mem-distill-model');
@@ -2550,15 +2556,14 @@ async function loadMemoryProfile() {
     }
     if ($('#mem-distill-tokens')) $('#mem-distill-tokens').value = dist.max_tokens || 8192;
     if ($('#mem-distill-meta')) {
-      const logState = (dist.need_log_turns ?? dist.need_turns ?? 0) > 0
-        ? `logs in ~${dist.need_log_turns ?? dist.need_turns} turns` : 'logs ready';
-      const stateState = (dist.need_state_turns ?? 0) > 0
-        ? `state in ~${dist.need_state_turns} turns` : 'state ready';
-      $('#mem-distill-meta').textContent = (dist.enabled ? `${logState} · ${stateState}` : 'Auto-distill off') + ` · ${dist.days || 0} days recorded`;
+      const fresh = dist.fresh_user_turns || 0;
+      const need = dist.need_turns ?? Math.max(0, (dist.interval || 4) - fresh);
+      const next = need > 0 ? `${need} more turn(s) to next slot` : 'slot ready';
+      $('#mem-distill-meta').textContent = (dist.enabled ? `auto on · ${next}` : 'Auto-distill off') +
+        ` · ${dist.slot_count || 0} slot(s) · ${fresh} fresh user turn(s)`;
     }
-    if ($('#mem-maxchars')) $('#mem-maxchars').value = dist.max_chars || 5000;
     if ($('#dmem-vec-enabled')) $('#dmem-vec-enabled').checked = !!dist.vectorize_enabled;
-    renderSections(dist.sections || []);
+    renderSlots(dist.slots || [], dist.meta || {}, dist.context_slots || 12);
   } catch (e) { toast('Failed to load profile: ' + e.message, 'err'); }
 }
 
@@ -2576,7 +2581,6 @@ async function saveMemoryGlobal() {
       mcp_timeout: +$('#mem-timeout').value || 180,
       mcp_enabled: $('#mem-enabled').checked,
       distill_vectorize_enabled: $('#dmem-vec-enabled') ? $('#dmem-vec-enabled').checked : false,
-      distill_max_chars: $('#mem-maxchars') ? (+$('#mem-maxchars').value || 0) : 0,
     }),
   });
   if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -2586,29 +2590,17 @@ async function saveMemoryGlobal() {
 async function saveMemoryProfile() {
   // Sending the built-in default text verbatim back as "custom" would freeze
   // it at today's default, so an untouched box still saves as empty = default.
-  const logPromptEl = $('#mem-distill-log-prompt');
-  const logPromptVal = logPromptEl ? logPromptEl.value : '';
-  const statePromptEl = $('#mem-distill-state-prompt');
-  const statePromptVal = statePromptEl ? statePromptEl.value : '';
-  const logInt = $('#mem-distill-log-interval') ? (+$('#mem-distill-log-interval').value || 4) : 4;
-  const stateInt = $('#mem-distill-state-interval') ? (+$('#mem-distill-state-interval').value || 10) : 10;
-  const logDays = $('#mem-log-days') ? (+$('#mem-log-days').value || 3) : 3;
-  const stateDays = $('#mem-state-days') ? (+$('#mem-state-days').value || 7) : 7;
-  // Injection windows are global context settings; update them alongside the
-  // profile so the UI numbers always take effect.
-  await api('/api/settings', {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ distill_log_days: logDays, distill_state_days: stateDays }),
-  });
+  const promptEl = $('#mem-distill-prompt');
+  const promptVal = promptEl ? promptEl.value : '';
+  const interval = $('#mem-distill-interval') ? (+$('#mem-distill-interval').value || 4) : 4;
+  const contextSlots = $('#mem-context-slots') ? (+$('#mem-context-slots').value || 12) : 12;
   const body = {
     collections: selectedRecall(),
     write_collection: $('#mem-write') ? $('#mem-write').value : '',
     enabled: $('#mem-distill-enabled') ? $('#mem-distill-enabled').checked : true,
-    interval: logInt,
-    log_interval: logInt,
-    state_interval: stateInt,
-    log_prompt: logPromptVal === memPromptDefault ? '' : logPromptVal,
-    state_prompt: statePromptVal === memStatePromptDefault ? '' : statePromptVal,
+    interval,
+    context_slots: contextSlots,
+    prompt: promptVal === memPromptDefault ? '' : promptVal,
   };
   const r = await api('/api/characters/' + encodeURIComponent(settings.char) + '/profile', {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -2624,8 +2616,9 @@ async function loadServerSettings() {
     if (s.upstream) $('#set-upstream').value = s.upstream;
     if (s.rerank_url) $('#set-rerank').value = s.rerank_url;
     applyRecallEnhanceSettings(s);
-    if (s.max_input_tokens) settings.max_input_tokens = s.max_input_tokens;
-    if (s.headroom != null) settings.headroom = s.headroom;
+    // Max input / headroom are fixed by the binary (16384 / 4096).
+    settings.max_input_tokens = s.max_input_tokens || 16384;
+    settings.headroom = s.headroom ?? 4096;
     if (s.history_min_turns) settings.history_min_turns = s.history_min_turns;
     if (s.sanitize_enabled) settings.sanitize_enabled = true;
     store.set('settings', settings);
@@ -2654,14 +2647,13 @@ async function saveDistillModuleSetting(patch, label) {
   if (!r.ok) throw new Error('HTTP ' + r.status);
   toast(label + ' saved');
 }
-['mem-distill-model', 'mem-distill-tokens', 'mem-maxchars'].forEach((id) => {
+['mem-distill-model', 'mem-distill-tokens'].forEach((id) => {
   const el = document.getElementById(id);
   if (el) el.addEventListener('change', () => {
     const patch = {};
     let label = '';
     if (id === 'mem-distill-model') { patch.distill_model = el.value.trim(); label = 'Distill model'; }
     if (id === 'mem-distill-tokens') { patch.distill_max_tokens = +el.value || 0; label = 'Distill reply tokens'; }
-    if (id === 'mem-maxchars') { patch.distill_max_chars = +el.value || 0; label = 'Fact sheet char cap'; }
     saveDistillModuleSetting(patch, label).catch((e) => toast('Save failed: ' + e.message, 'err'));
   });
 });
@@ -2700,27 +2692,13 @@ $('#btn-mem-route-test') && ($('#btn-mem-route-test').onclick = () => asyncActio
   }
   out.innerHTML = html;
 }));
-function bindDistillRun(btnId, mode, label) {
-  const btn = $('#' + btnId);
-  if (!btn) return;
-  btn.onclick = () => asyncAction(btn, async () => {
-    if ($('#mem-distill-meta')) $('#mem-distill-meta').textContent = `Distilling ${mode}… (may take a while, keep this page open)`;
-    const r = await api('/api/distilled/run', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session: settings.char, mode }) });
-    const j = await r.json();
-    if (!j.ok) throw new Error(j.error || ('HTTP ' + r.status));
-    toast(label + ' done');
-    await loadMemoryProfile();
-  });
-}
-bindDistillRun('btn-mem-distill-log-run', 'log', 'Distill logs');
-bindDistillRun('btn-mem-distill-state-run', 'state', 'Distill state');
-$('#btn-mem-rebuild') && ($('#btn-mem-rebuild').onclick = () => asyncAction($('#btn-mem-rebuild'), async () => {
-  if (!(await uiConfirm('Rebuild the fact table from the distilled_memory rows in chat.jsonl? A distilled.md.bak backup is written first; no LLM call.'))) return;
-  const r = await api('/api/distilled/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session: settings.char }) });
+$('#btn-mem-distill-run') && ($('#btn-mem-distill-run').onclick = () => asyncAction($('#btn-mem-distill-run'), async () => {
+  if ($('#mem-distill-meta')) $('#mem-distill-meta').textContent = 'Distilling… (may take a while, keep this page open)';
+  const r = await api('/api/distilled/run', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session: settings.char }) });
   const j = await r.json();
   if (!j.ok) throw new Error(j.error || ('HTTP ' + r.status));
-  toast(`Backfill done: ${j.sheets} records → ${j.days} days`);
+  toast('Distill done');
   await loadMemoryProfile();
 }));
 
@@ -2888,8 +2866,6 @@ $('#set-model').onchange = (e) => setChatModel(e.target.value, true);
 
 /* ---------- settings ---------- */
 function fillSettingsForm() {
-  $('#set-window').value = settings.max_input_tokens || 16384;
-  if ($('#set-headroom')) $('#set-headroom').value = settings.headroom ?? 4096;
   $('#set-uiscale').value = settings.ui_scale || 100;
   $('#set-minrounds').value = settings.history_min_turns || 4;
   $('#set-sanitize').checked = !!settings.sanitize_enabled;
@@ -2909,8 +2885,8 @@ function fillSettingsForm() {
   applyTheme();
 }
 async function saveSettings(silent) {
-  settings.max_input_tokens = Math.min(2000000, Math.max(2048, +$('#set-window').value || 16384));
-  settings.headroom = Math.min(131072, Math.max(0, +($('#set-headroom')?.value || 0)));
+  settings.max_input_tokens = 16384;
+  settings.headroom = 4096;
   settings.ui_scale = Math.min(150, Math.max(80, +$('#set-uiscale').value || 100));
   settings.history_min_turns = Math.min(50, Math.max(1, +$('#set-minrounds').value || 4));
   settings.rerank_url = $('#set-rerank').value.trim() || settings.rerank_url;
@@ -2937,8 +2913,6 @@ async function saveSettings(silent) {
   const body = {
     rerank_url: $('#set-rerank').value.trim(),
     user_name: settings.user_name,
-    max_input_tokens: settings.max_input_tokens,
-    headroom: settings.headroom,
     history_min_turns: settings.history_min_turns,
     chat_model: settings.model || '',
     context_sanitize: { enabled: $('#set-sanitize').checked },
@@ -3194,7 +3168,7 @@ function scheduleSettingsSave() {
   clearTimeout(settingsSaveTimer);
   settingsSaveTimer = setTimeout(() => saveSettings(true).catch((e) => toast('Preference save failed: ' + e.message, 'err')), 600);
 }
-['set-window', 'set-headroom', 'set-uiscale', 'set-minrounds', 'set-rerank', 'set-stream', 'set-visible', 'set-avatar-size', 'set-chat-measure', 'set-composer-lines', 'set-user']
+['set-uiscale', 'set-minrounds', 'set-rerank', 'set-stream', 'set-visible', 'set-avatar-size', 'set-chat-measure', 'set-composer-lines', 'set-user']
   .forEach((id) => { const el = document.getElementById(id); if (el) el.addEventListener('change', scheduleSettingsSave); });
 // upstream/key are saved only via the explicit button (dirty-tracked).
 let upstreamDirty = false, apiKeyDirty = false;

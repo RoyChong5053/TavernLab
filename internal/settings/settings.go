@@ -31,20 +31,9 @@ type Settings struct {
 	MCPCollection          string            `json:"mcp_collection,omitempty"`
 	MCPEnabled             bool              `json:"mcp_enabled"`
 	MCPTimeout             int               `json:"mcp_timeout,omitempty"` // wait budget for search/store; 0 = no wait
-	// Retrieval knobs (top-k, threshold, chunk size, budget) live on
-	// rag-mcp-server. TavernLab is a thin client: it injects whatever the
-	// server returns, verbatim, and only owns how long to wait for it.
-	// Input-only context management. TavernLab no longer sends a reply
-	// reserve/floor or max_tokens ceiling for chat: the model stops naturally
-	// (or when the backend's physical KV window is full).
-	//   MaxInputTokens = hard ceiling on the assembled input prompt.
-	//   Headroom       = safety margin below MaxInputTokens; the soft trim
-	//                    target is MaxInputTokens - Headroom. Larger headroom
-	//                    trims earlier, smaller trims later.
-	// Thinking tokens are output-side telemetry only, never input budget.
-	MaxInputTokens   int    `json:"max_input_tokens,omitempty"`  // default 16384
-	Headroom         int    `json:"headroom,omitempty"`          // default 4096
-	HistoryMinTurns  int    `json:"history_min_turns,omitempty"` // chat rounds kept above the floor (default 4)
+	// Input-only context management. MaxInput (16384) and Headroom (4096) are
+	// fixed in internal/engine and intentionally NOT configurable here.
+	HistoryMinTurns  int    `json:"history_min_turns,omitempty"` // default chat floor in turns (default 4)
 	CurrentChar      string `json:"current_char,omitempty"`      // source of truth for web + app
 	UserName         string `json:"user_name,omitempty"`         // export attribution / {{user}}
 	NtfyURL          string `json:"ntfy_url,omitempty"`          // self-hosted ntfy base, empty = disabled
@@ -55,41 +44,28 @@ type Settings struct {
 	// UserTimezone is the IANA zone the time_anchor (and distillation
 	// timestamp) renders in, so the anchor is correct even when the server
 	// runs in another zone. Default Asia/Kuala_Lumpur.
-	UserTimezone         string `json:"user_timezone,omitempty"`
-	DistillEnabled       bool   `json:"distill_enabled"`                  // auto-distill every N user turns
-	DistillInterval      int    `json:"distill_interval,omitempty"`       // legacy alias for DistillLogInterval
-	DistillLogInterval   int    `json:"distill_log_interval,omitempty"`   // user turns between L2 log runs (default 4)
-	DistillStateInterval int    `json:"distill_state_interval,omitempty"` // user turns between L1 state runs (default 10)
-	DistillLogDays       int    `json:"distill_log_days,omitempty"`       // days of L2 logs injected into context (default 3)
-	DistillStateDays     int    `json:"distill_state_days,omitempty"`     // days of L1 state injected into context (default 7)
-	DistillStatePrompt   string `json:"distill_state_prompt,omitempty"`   // empty = built-in DefaultStatePrompt
-	DistillMaxChars      int    `json:"distill_max_chars,omitempty"`      // fact-sheet character budget (default 4000)
-	DistillRetainDays    int    `json:"distill_retain_days,omitempty"`    // always keep at least N days (default 3)
-	// Code-side retention guards (the LLM never deletes; these enforce size).
-	DistillStateMaxDays  int    `json:"distill_state_max_days,omitempty"`  // max [USER STATE] days (default 30)
-	DistillMaxLogPerDay  int    `json:"distill_max_log_per_day,omitempty"` // max [LOG] entries per day (default 40)
-	DistillMaxEntryChars int    `json:"distill_max_entry_chars,omitempty"` // max chars per log entry (default 300)
-	DistillMaxTokens     int    `json:"distill_max_tokens,omitempty"`      // reply tokens per extraction (default 8192; thinking models spend it on reasoning)
-	DistillModel         string `json:"distill_model,omitempty"`           // empty = main model
-	DistillPrompt        string `json:"distill_prompt,omitempty"`          // legacy/global L2 log prompt; empty = built-in default
-	DistillLogPrompt     string `json:"distill_log_prompt,omitempty"`      // global L2 log prompt (empty = built-in)
+	UserTimezone string `json:"user_timezone,omitempty"`
+	// Slot-based distillation: one run = one timestamped slot appended to
+	// characters/<name>/distill_slots.jsonl. Per-character enabled/interval/
+	// context_slots/prompt live in characters/<name>/profile.json.
+	DistillEnabled      bool   `json:"distill_enabled"`                 // legacy fallback for profiles without one
+	DistillInterval     int    `json:"distill_interval,omitempty"`      // user turns between slot runs (default 4)
+	DistillContextSlots int    `json:"distill_context_slots,omitempty"` // newest slots kept as injection pool (default 12)
+	DistillMaxTokens    int    `json:"distill_max_tokens,omitempty"`    // reply tokens per run (default 8192)
+	DistillModel        string `json:"distill_model,omitempty"`         // empty = main model
+	DistillPrompt       string `json:"distill_prompt,omitempty"`        // global default prompt; empty = built-in
 	// ChatModel is the single source of truth for the main chat model used by
 	// the WebUI, the Flutter app and (via fallback) titles/distillation. It is
 	// the one model alias TavernLab sends when the client omits one. Empty =
 	// Defaults().ChatModel. Never hardcode an alias elsewhere: one-api is the
 	// source of truth and aliases get renamed.
 	ChatModel string `json:"chat_model,omitempty"`
-	// DistillRecentLogs is how many of the most recent [LOG] entries are shown
-	// back to the extractor so it can write continuous, non-duplicative
-	// entries. Bounded on purpose: the extractor must never see the whole diary,
-	// or its output could grow with history. 0 = default (30).
-	DistillRecentLogs int `json:"distill_recent_logs,omitempty"`
 	// DistillVectorize appends each distillation's audit file
-	// (raw window + delta + movement, see internal/vectorize) to the recall
-	// collection via store_memory. Same-collection append-only: a rebuild
+	// (raw window + slot output + movement, see internal/vectorize) to the
+	// recall collection via store_memory. Same-collection append-only: a rebuild
 	// would wipe distilled lines, so mixed collections must never reindex.
 	DistillVectorizeEnabled    bool   `json:"distill_vectorize_enabled"`
-	DistillVectorizeCollection string `json:"distill_vectorize_collection,omitempty"` // empty = follow MCPCollection
+	DistillVectorizeCollection string `json:"distill_vectorize_collection,omitempty"` // empty = follow profile write collection
 	DistillTmpKeep             int    `json:"distill_tmp_keep,omitempty"`             // audit files kept per char (default 1000)
 	// Reitti is the OPTIONAL movement-evidence source for distillation
 	// (reitti-mcp on m64). Entirely independent of the GT20 gps-logger feed
@@ -109,50 +85,37 @@ type Settings struct {
 	AppToken            string `json:"app_token,omitempty"`             // static Bearer for the Flutter app
 	// ContextSanitize strips emoji/kaomoji/rare glyphs from the context that
 	// gets packaged for the API. chat.jsonl and the web UI keep the raw text
-	// verbatim. Global switch, OFF by default: it targets the "pattern
-	// reinforcement loop" (overfitting) on small local models. See
-	// internal/sanitize for the category ranges.
+	// verbatim. Global switch, OFF by default.
 	ContextSanitize *sanitize.Config `json:"context_sanitize,omitempty"`
 }
 
 // Defaults for a fresh checkout talking to the home LAN.
 func Defaults() Settings {
 	return Settings{
-		Upstream:             "http://192.168.10.2:3000",
-		RerankURL:            "http://127.0.0.1:11437",
-		RAGRerankMargin:      0.15,
-		MCPURL:               "http://192.168.10.2:8199",
-		MCPCollection:        "",
-		MCPEnabled:           false,
-		MCPTimeout:           180,
-		MaxInputTokens:       16384,
-		Headroom:             4096,
-		HistoryMinTurns:      4,
-		CurrentChar:          "Leer乐儿",
-		UserName:             "RoyChong",
-		PaikkaURL:            "http://192.168.100.38:8081",
-		LocationStaleMin:     30,
-		LocationEnabled:      true,
-		UserTimezone:         "Asia/Kuala_Lumpur",
-		DistillInterval:      4,
-		DistillLogInterval:   4,
-		DistillStateInterval: 10,
-		DistillLogDays:       3,
-		DistillStateDays:     7,
-		DistillMaxChars:      4000,
-		DistillRetainDays:    3,
-		DistillStateMaxDays:  7,
-		DistillMaxLogPerDay:  40,
-		DistillMaxEntryChars: 300,
-		DistillMaxTokens:     8192,
-		DistillRecentLogs:    30,
-		DistillTmpKeep:       1000,
-		ChatModel:            "auto-chat",
-		ReittiEnabled:        false,
-		ReittiMCPURL:         "http://192.168.100.78:8200",
-		ReittiTimezone:       "Asia/Kuala_Lumpur",
-		ReittiWindowHours:    3,
-		ReittiTimeoutSec:     15,
+		Upstream:            "http://192.168.10.2:3000",
+		RerankURL:           "http://127.0.0.1:11437",
+		RAGRerankMargin:     0.15,
+		MCPURL:              "http://192.168.10.2:8199",
+		MCPCollection:       "",
+		MCPEnabled:          false,
+		MCPTimeout:          180,
+		HistoryMinTurns:     4,
+		CurrentChar:         "Leer乐儿",
+		UserName:            "RoyChong",
+		PaikkaURL:           "http://192.168.100.38:8081",
+		LocationStaleMin:    30,
+		LocationEnabled:     true,
+		UserTimezone:        "Asia/Kuala_Lumpur",
+		DistillInterval:     4,
+		DistillContextSlots: 12,
+		DistillMaxTokens:    8192,
+		DistillTmpKeep:      1000,
+		ChatModel:           "auto-chat",
+		ReittiEnabled:       false,
+		ReittiMCPURL:        "http://192.168.100.78:8200",
+		ReittiTimezone:      "Asia/Kuala_Lumpur",
+		ReittiWindowHours:   3,
+		ReittiTimeoutSec:    15,
 	}
 }
 
@@ -197,21 +160,6 @@ func Load(root string) Settings {
 	if f.MCPTimeout > 0 {
 		s.MCPTimeout = f.MCPTimeout
 	}
-	if f.MaxInputTokens > 0 {
-		s.MaxInputTokens = f.MaxInputTokens
-	} else {
-		// Migration from the previous context_window name.
-		var legacy struct {
-			ContextWindow int `json:"context_window"`
-		}
-		_ = json.Unmarshal(b, &legacy)
-		if legacy.ContextWindow > 0 {
-			s.MaxInputTokens = legacy.ContextWindow
-		}
-	}
-	if f.Headroom > 0 {
-		s.Headroom = f.Headroom
-	}
 	if f.HistoryMinTurns > 0 {
 		s.HistoryMinTurns = f.HistoryMinTurns
 	}
@@ -233,9 +181,6 @@ func Load(root string) Settings {
 	if f.LocationStaleMin > 0 {
 		s.LocationStaleMin = f.LocationStaleMin
 	}
-	// LocationEnabled defaults true: only an explicit false disables it.
-	// Load starts from Defaults (true), so honour explicit false here and
-	// treat absent key as true for old settings files.
 	if explicitEmpty(b, "location_enabled") {
 		s.LocationEnabled = f.LocationEnabled
 	} else {
@@ -250,37 +195,18 @@ func Load(root string) Settings {
 	s.DistillEnabled = f.DistillEnabled
 	if f.DistillInterval > 0 {
 		s.DistillInterval = f.DistillInterval
-		s.DistillLogInterval = f.DistillInterval
+	} else {
+		// Legacy alias from the split STATE/LOG model.
+		var legacy struct {
+			LogInterval int `json:"distill_log_interval"`
+		}
+		_ = json.Unmarshal(b, &legacy)
+		if legacy.LogInterval > 0 {
+			s.DistillInterval = legacy.LogInterval
+		}
 	}
-	if f.DistillLogInterval > 0 {
-		s.DistillLogInterval = f.DistillLogInterval
-	}
-	if f.DistillStateInterval > 0 {
-		s.DistillStateInterval = f.DistillStateInterval
-	}
-	if f.DistillLogDays > 0 {
-		s.DistillLogDays = f.DistillLogDays
-	}
-	if f.DistillStateDays > 0 {
-		s.DistillStateDays = f.DistillStateDays
-	}
-	if f.DistillStatePrompt != "" {
-		s.DistillStatePrompt = f.DistillStatePrompt
-	}
-	if f.DistillMaxChars > 0 {
-		s.DistillMaxChars = f.DistillMaxChars
-	}
-	if f.DistillRetainDays > 0 {
-		s.DistillRetainDays = f.DistillRetainDays
-	}
-	if f.DistillStateMaxDays > 0 {
-		s.DistillStateMaxDays = f.DistillStateMaxDays
-	}
-	if f.DistillMaxLogPerDay > 0 {
-		s.DistillMaxLogPerDay = f.DistillMaxLogPerDay
-	}
-	if f.DistillMaxEntryChars > 0 {
-		s.DistillMaxEntryChars = f.DistillMaxEntryChars
+	if f.DistillContextSlots > 0 {
+		s.DistillContextSlots = f.DistillContextSlots
 	}
 	if f.DistillMaxTokens > 0 {
 		s.DistillMaxTokens = f.DistillMaxTokens
@@ -290,14 +216,14 @@ func Load(root string) Settings {
 	}
 	if f.DistillPrompt != "" {
 		s.DistillPrompt = f.DistillPrompt
-	}
-	if f.DistillLogPrompt != "" {
-		s.DistillLogPrompt = f.DistillLogPrompt
-	} else if f.DistillPrompt != "" {
-		s.DistillLogPrompt = f.DistillPrompt
-	}
-	if f.DistillRecentLogs > 0 {
-		s.DistillRecentLogs = f.DistillRecentLogs
+	} else {
+		var legacy struct {
+			LogPrompt string `json:"distill_log_prompt"`
+		}
+		_ = json.Unmarshal(b, &legacy)
+		if legacy.LogPrompt != "" {
+			s.DistillPrompt = legacy.LogPrompt
+		}
 	}
 	s.DistillVectorizeEnabled = f.DistillVectorizeEnabled
 	if f.DistillVectorizeCollection != "" || explicitEmpty(b, "distill_vectorize_collection") {
@@ -309,8 +235,6 @@ func Load(root string) Settings {
 	if f.ChatModel != "" {
 		s.ChatModel = f.ChatModel
 	}
-	// ReittiEnabled defaults false (opt-in experiment): Load starts from
-	// Defaults(false), and only an explicit true turns it on.
 	s.ReittiEnabled = f.ReittiEnabled
 	if f.ReittiMCPURL != "" {
 		s.ReittiMCPURL = f.ReittiMCPURL
@@ -336,8 +260,6 @@ func Load(root string) Settings {
 	if f.AppToken != "" {
 		s.AppToken = f.AppToken
 	}
-	// ContextSanitize defaults to nil (off). Only an explicit object enables it;
-	// absent key leaves Defaults() (disabled) untouched.
 	if f.ContextSanitize != nil {
 		s.ContextSanitize = f.ContextSanitize
 	}
