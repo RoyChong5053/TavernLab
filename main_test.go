@@ -693,3 +693,25 @@ func TestForwardDistillAcceptsFreeProse(t *testing.T) {
 		t.Fatalf("empty response should retry once: calls=%d outcome=%q", calls, outcome)
 	}
 }
+
+func TestLegacySplitSettingsPromptIgnored(t *testing.T) {
+	root := t.TempDir()
+	raw := `{"distill_log_interval":4,"distill_state_interval":10,"distill_prompt":"old extractor","distill_log_prompt":"old log"}`
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := settings.Load(root)
+	if s.DistillPrompt != "" {
+		t.Fatalf("legacy split settings must ignore old distill_prompt, got %q", s.DistillPrompt)
+	}
+	if s.DistillInterval != 4 {
+		t.Fatalf("interval should still migrate, got %d", s.DistillInterval)
+	}
+	// A non-legacy file honours an explicitly configured global prompt.
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"distill_prompt":"new custom"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := settings.Load(root).DistillPrompt; got != "new custom" {
+		t.Fatalf("new config distill_prompt = %q, want new custom", got)
+	}
+}

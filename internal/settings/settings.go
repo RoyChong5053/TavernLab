@@ -214,16 +214,20 @@ func Load(root string) Settings {
 	if f.DistillModel != "" {
 		s.DistillModel = f.DistillModel
 	}
-	if f.DistillPrompt != "" {
+	// distill_prompt is only honoured when the file is not a legacy split
+	// STATE/LOG config: old configs saved the old fact-extractor prompt there,
+	// which must not override the new slot-memory default.
+	var legacyPromptCfg struct {
+		LogInterval   int    `json:"distill_log_interval"`
+		StateInterval int    `json:"distill_state_interval"`
+		LogPrompt     string `json:"distill_log_prompt"`
+		StatePrompt   string `json:"distill_state_prompt"`
+	}
+	_ = json.Unmarshal(b, &legacyPromptCfg)
+	legacySplit := legacyPromptCfg.LogInterval > 0 || legacyPromptCfg.StateInterval > 0 ||
+		legacyPromptCfg.LogPrompt != "" || legacyPromptCfg.StatePrompt != ""
+	if !legacySplit && f.DistillPrompt != "" {
 		s.DistillPrompt = f.DistillPrompt
-	} else {
-		var legacy struct {
-			LogPrompt string `json:"distill_log_prompt"`
-		}
-		_ = json.Unmarshal(b, &legacy)
-		if legacy.LogPrompt != "" {
-			s.DistillPrompt = legacy.LogPrompt
-		}
 	}
 	s.DistillVectorizeEnabled = f.DistillVectorizeEnabled
 	if f.DistillVectorizeCollection != "" || explicitEmpty(b, "distill_vectorize_collection") {
